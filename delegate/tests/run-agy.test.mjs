@@ -1,7 +1,7 @@
 // node --test delegate/tests/run-agy.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { agentFileOf, agentKindOf, argsOf, createTranslator, promptOf, recoveredTurn, retrySuffix, nextRetryState } from '../scripts/run-agy.mjs'
+import { agentFileOf, agentKindOf, argsOf, interactiveArgsOf, isInteractiveMode, ensureTrustedWorkspace, matchConversation, evaluateInteractiveTurn, expectedLabelOf, servedLabelsOf, modelCheckOf, createTranslator, promptOf, recoveredTurn, retrySuffix, nextRetryState } from '../scripts/run-agy.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -201,5 +201,178 @@ test('the run_code examples in the agent prompts run in the ptc sandbox', { time
         if (code.includes('示例 3')) assert.match(text, /改 1 处；测试 通过；残留 0/)
       }
     }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+// 模型核对：按独立日志里的标签判断请求的模型是否生效
+{
+  const a = argsOf({ mode: 'work', model: 'gemini-4-hydrogen-high' }, 'p', null, 'C:/x/agy.log')
+  assert.deepEqual(a.slice(a.indexOf('--log-file'), a.indexOf('--log-file') + 2), ['--log-file', 'C:/x/agy.log'])
+  assert.ok(!argsOf({ mode: 'work' }, 'p', null).includes('--log-file'))
+  assert.equal(expectedLabelOf('gemini-4-hydrogen-high'), 'Gemini 4 Hydrogen (High)')
+  assert.equal(expectedLabelOf('gemini-4-neon-xhigh'), 'Gemini 4 Neon (XHigh)')
+  assert.equal(expectedLabelOf('gemini-4-hydrogen'), null)
+  const log = 'I1 x] Propagating selected model override to backend: label="Gemini 4 Argon (Medium)"\nI2 y] Propagating selected model override to backend: label="Gemini 4 Argon (Medium)"\n'
+  assert.deepEqual(servedLabelsOf(log), ['Gemini 4 Argon (Medium)'])
+  assert.match(modelCheckOf('gemini-4-hydrogen-high', servedLabelsOf(log)), /实际选中：Gemini 4 Argon \(Medium\)/)
+  assert.equal(modelCheckOf('gemini-4-hydrogen-high', ['Gemini 4 Argon (Medium)', 'Gemini 4 Hydrogen (High)']), null)
+  assert.equal(modelCheckOf('gemini-4-hydrogen-high', []), null)
+}
+
+
+test('交互模式开关与参数：默认 print，DELEGATE_AGY_MODE=interactive 或 job.agyMode=interactive 才切交互', () => {
+  const prev = process.env.DELEGATE_AGY_MODE
+  try {
+    delete process.env.DELEGATE_AGY_MODE
+    assert.equal(isInteractiveMode({}), false)
+    assert.equal(isInteractiveMode({ agyMode: 'interactive' }), true)
+    process.env.DELEGATE_AGY_MODE = 'interactive'
+    assert.equal(isInteractiveMode({}), true)
+    assert.equal(isInteractiveMode({ agyMode: 'print' }), false)
+  } finally {
+    if (prev === undefined) delete process.env.DELEGATE_AGY_MODE
+    else process.env.DELEGATE_AGY_MODE = prev
+  }
+  const args = interactiveArgsOf({ mode: 'work', model: 'gemini-4-hydrogen-medium' }, 'hello', 'conv-1', 'C:/x/a.log')
+  assert.deepEqual(args, [
+    '--agent', 'cc-delegate-work',
+    '--dangerously-skip-permissions',
+    '--model', 'gemini-4-hydrogen-medium',
+    '--conversation', 'conv-1',
+    '--log-file', 'C:/x/a.log',
+    '-i', 'hello',
+  ])
+  assert.ok(!args.includes('--output-format'))
+})
+
+test('ensureTrustedWorkspace 原子写入并保留其他键，不重复添加', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-trust-'))
+  try {
+    const file = path.join(dir, 'settings.json')
+    fs.writeFileSync(file, JSON.stringify({ theme: 'dark', trustedWorkspaces: ['C:\\existing'] }))
+    const cwd = path.join(dir, 'proj')
+    assert.equal(ensureTrustedWorkspace(cwd, file), true)
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(saved.theme, 'dark')
+    assert.deepEqual(saved.trustedWorkspaces, ['C:\\existing', path.resolve(cwd)])
+    assert.equal(ensureTrustedWorkspace(cwd, file), false)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('matchConversation 只认启动后新出现的 brain 目录且首条 USER_INPUT 含前 200 字', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-brain-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'old-conv'))
+    fs.mkdirSync(path.join(dir, 'other-conv'))
+    fs.mkdirSync(path.join(dir, 'mine-conv'))
+    const prompt = '工作目录：C:/x\n\n' + 'A'.repeat(250)
+    const stepsMap = {
+      'old-conv': [{ step_index: 0, type: 'USER_INPUT', content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>` }],
+      'other-conv': [{ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\ncompletely different\n</USER_REQUEST>' }],
+      'mine-conv': [{ step_index: 0, type: 'USER_INPUT', content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>` }],
+    }
+    assert.equal(matchConversation(dir, new Set(['old-conv']), prompt, id => stepsMap[id] ?? []), 'mine-conv')
+    assert.equal(matchConversation(dir, new Set(['old-conv', 'mine-conv']), prompt, id => stepsMap[id] ?? []), null)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('transcript_full 步骤转成 events.jsonl 的 assistant 事件（含思考、文本、ptc run_code 与 usage）', () => {
+  const tr = createTranslator('gemini-4-hydrogen-medium')
+  const ev1 = tr.onTranscriptStep({
+    step_index: 1,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    thinking: '先读文件',
+    content: '',
+    tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: 'ptc', ToolName: 'run_code', Arguments: { description: '读', code: 'return 1' } } }],
+    input_tokens: 500,
+    cache_read_tokens: 100,
+    output_tokens: 40,
+  })
+  assert.equal(ev1.length, 1)
+  assert.deepEqual(ev1[0].message.content, [
+    { type: 'thinking', thinking: '先读文件' },
+    { type: 'tool_use', name: 'run_code', input: { description: '读', code: 'return 1' } },
+  ])
+  const ev2 = tr.onTranscriptStep({
+    step_index: 3,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    content: 'ok',
+    input_tokens: 600,
+    cache_read_tokens: 200,
+    output_tokens: 10,
+  })
+  assert.equal(ev2[0].message.content[0].text, 'ok')
+  assert.equal(tr.turns, 2)
+  assert.equal(tr.context, 800)
+  assert.deepEqual(tr.usage, { input: 1100, cacheRead: 300, cacheWrite: 0, output: 50 })
+})
+
+test('evaluateInteractiveTurn 回合结束与断流恢复/失败判定', () => {
+  const base = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'hi' },
+  ]
+  assert.deepEqual(evaluateInteractiveTurn(base, 0, 5000), { done: false })
+  const withTool = [...base, { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ name: 'call_mcp_tool' }] }]
+  assert.deepEqual(evaluateInteractiveTurn(withTool, 0, 5000), { done: false })
+  const final = [...withTool, { step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'done' }]
+  assert.deepEqual(evaluateInteractiveTurn(final, 0, 1000), { done: false })
+  assert.deepEqual(evaluateInteractiveTurn(final, 0, 1500), { done: true, ok: true, text: 'done', interrupts: 0 })
+  const errThenRecover = [...base, { step_index: 1, type: 'ERROR_MESSAGE', error: 'stream err' }, { step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'ok' }]
+  assert.deepEqual(evaluateInteractiveTurn(errThenRecover, 0, 1500), { done: true, ok: true, text: 'ok', interrupts: 1 })
+  const errStall = [...base, { step_index: 1, type: 'ERROR_MESSAGE', error: 'fatal err' }]
+  assert.deepEqual(evaluateInteractiveTurn(errStall, 0, 2000, 15000, false), { done: false })
+  assert.deepEqual(evaluateInteractiveTurn(errStall, 0, 15000, 15000, false), { done: true, ok: false, error: 'fatal err' })
+})
+
+test('agy-pty.py ConPTY 宿主支持启动、input+\\r、screen 日志与 kill 退出', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pty-test-'))
+  const screen = path.join(dir, 'screen.log')
+  const pty = path.resolve(import.meta.dirname, '..', 'scripts', 'agy-pty.py')
+  try {
+    const child = spawn('python', ['-I', pty, '--cwd', dir, '--screen', screen, '--', 'python', '-I', '-u', '-c', 'import sys, time; s = sys.stdin.readline().strip(); print("ECHO:" + s, flush=True); time.sleep(30)'], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const events = []
+    let buf = ''
+    let killed = false
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', d => {
+      buf += d
+      let i
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim()
+        buf = buf.slice(i + 1)
+        if (!line) continue
+        const ev = JSON.parse(line)
+        events.push(ev)
+        if (ev.event === 'started') {
+          setTimeout(() => child.stdin.write(JSON.stringify({ type: 'input', text: 'ping-123' }) + '\n'), 200)
+          const poll = setInterval(() => {
+            try {
+              if (!killed && fs.readFileSync(screen, 'utf8').includes('ECHO:ping-123')) {
+                killed = true
+                clearInterval(poll)
+                child.stdin.write(JSON.stringify({ type: 'kill' }) + '\n')
+              }
+            } catch {}
+          }, 50)
+          setTimeout(() => { clearInterval(poll); if (!killed) { killed = true; child.stdin.write(JSON.stringify({ type: 'kill' }) + '\n') } }, 5000).unref?.()
+        }
+      }
+    })
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject)
+      child.on('close', resolve)
+    })
+    assert.equal(code, 0)
+    assert.equal(events[0]?.event, 'started')
+    assert.ok(typeof events[0]?.pid === 'number' && events[0].pid > 0)
+    assert.equal(events[events.length - 1]?.event, 'exit')
+    assert.match(fs.readFileSync(screen, 'utf8'), /ECHO:ping-123/)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })

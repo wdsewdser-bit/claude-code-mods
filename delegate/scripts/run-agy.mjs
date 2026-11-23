@@ -139,6 +139,7 @@ const COMMON_RULES = [
   '',
   '## 唯一的工具：run_code',
   '用 call_mcp_tool 调用，ServerName 填 "ptc"，ToolName 填 "run_code"，Arguments 是 {"description": "<一句中文，说明这个程序要做什么>", "code": "<异步函数体>"}，可选 timeoutMs、root、maxChars。description 必填，用户靠它看你在做什么。',
+  '每次调用只打印需要的摘录，单次输出上限约 9500 字节（中文约 3000 字），超出部分会被截掉，结尾提示“输出被截断”并写明显示到第几行：没显示的就是没读到。读文件每次约 60–80 行，一次调用只读一段。大文件用 tools.grep 定位、tools.read 带 offset/limit 分批读；看到“输出被截断”或“saved to”就说明没读全，从提示的位置接着读，不要当作已读。',
   '程序里只有 console.log 的输出和 return 的值会回来。相对路径以任务给的工作目录为准。',
   '',
   ...hardRules('sync'),
@@ -219,15 +220,64 @@ export const promptOf = (job, first) => {
 // ptc:false 选不带 ptc 的 native agent（对照组）；否则按模式选 work / read。
 export const agentKindOf = job => (job.ptc === false ? 'native' : job.mode === 'work' ? 'work' : 'read')
 
-export const argsOf = (job, prompt, conversation) => {
+export const isInteractiveMode = job => (job?.agyMode ?? process.env.DELEGATE_AGY_MODE) === 'interactive'
+
+export const argsOf = (job, prompt, conversation, logFile) => {
   const kind = agentKindOf(job)
   // 只读靠 agent 的工具白名单（没有写文件和命令工具），所以两种模式都自动批准：
   // print 模式下被拒的权限请求会让这一轮直接结束、报告为空。
   const args = [`--print=${prompt}`, '--output-format', 'stream-json', '--agent', AGENTS[kind].name, '--dangerously-skip-permissions']
   if (typeof job.model === 'string' && job.model !== '') args.push('--model', job.model)
   if (conversation) args.push('--conversation', conversation)
+  // 每轮单独的日志文件：agy 默认按秒命名，同一秒启动的额度探测会写进同一个文件、覆盖模型标签。
+  if (logFile) args.push('--log-file', logFile)
   return args
 }
+
+export const interactiveArgsOf = (job, prompt, conversation, logFile) => {
+  const kind = agentKindOf(job)
+  const args = ['--agent', AGENTS[kind].name, '--dangerously-skip-permissions']
+  if (typeof job.model === 'string' && job.model !== '') args.push('--model', job.model)
+  if (conversation) args.push('--conversation', conversation)
+  if (logFile) args.push('--log-file', logFile)
+  args.push('-i', prompt)
+  return args
+}
+
+export const ensureTrustedWorkspace = (cwd, settingsFile = path.join(home, '.gemini', 'antigravity-cli', 'settings.json')) => {
+  const norm = path.resolve(cwd)
+  let cfg = {}
+  try {
+    const raw = fs.readFileSync(settingsFile, 'utf8')
+    if (raw.trim() !== '') cfg = JSON.parse(raw)
+  } catch {}
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) cfg = {}
+  const list = Array.isArray(cfg.trustedWorkspaces) ? cfg.trustedWorkspaces : []
+  if (list.some(p => String(p).toLowerCase() === norm.toLowerCase())) return false
+  cfg.trustedWorkspaces = [...list, norm]
+  fs.mkdirSync(path.dirname(settingsFile), { recursive: true })
+  const tmp = `${settingsFile}.tmp.${process.pid}.${Date.now()}`
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n')
+  fs.renameSync(tmp, settingsFile)
+  return true
+}
+
+// 请求的模型 id → agy 日志里的标签，如 gemini-4-hydrogen-high → "Gemini 4 Hydrogen (High)"；不带档位的 id 不核对。
+export const expectedLabelOf = model => {
+  const m = typeof model === 'string' ? model.match(/^gemini-(\d+(?:\.\d+)?)-([a-z]+)-(low|medium|high|xhigh)$/) : null
+  if (!m) return null
+  const cap = s => s[0].toUpperCase() + s.slice(1)
+  return `Gemini ${m[1]} ${cap(m[2])} (${m[3] === 'xhigh' ? 'XHigh' : cap(m[3])})`
+}
+// agy 日志里 "Propagating selected model override to backend: label=..." 的全部标签（去重，按出现顺序）。
+export const servedLabelsOf = text => [...new Set([...String(text).matchAll(/override to backend: label="([^"\n]+)"/g)].map(m => m[1]))]
+// 请求的模型没出现在实际标签里时给出一行提示；看不到标签（日志缺失）时不报。
+export const modelCheckOf = (model, labels) => {
+  const want = expectedLabelOf(model)
+  if (!want || labels.length === 0 || labels.includes(want)) return null
+  return `[模型核对] 请求 ${model}（${want}），agy 实际选中：${labels.join('、')}`
+}
+const turnLogs = []
 
 // agy event → the Claude-stream-shaped lines liveEvents/usageOf already read.
 // thinkingOf(stepIndex)：stream-json 里没有思考文本（只有 thinking_tokens），由调用方从 agy 的会话转写里取。
@@ -278,6 +328,32 @@ export const createTranslator = (model, thinkingOf = () => '') => {
         }
       }
       return out
+    },
+    onTranscriptStep(step) {
+      if (!step || step.source !== 'MODEL' || step.type !== 'PLANNER_RESPONSE' || step.status !== 'DONE') return []
+      const thought = typeof step.thinking === 'string' ? step.thinking.trim() : ''
+      const content = typeof step.content === 'string' ? step.content : ''
+      const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : []
+      const blocks = []
+      if (thought !== '') blocks.push({ type: 'thinking', thinking: thought })
+      if (content.trim() !== '') blocks.push({ type: 'text', text: content })
+      for (const tc of toolCalls) {
+        const raw = String(tc?.name ?? 'tool')
+        const params = tc?.args ?? {}
+        const ptc = raw === 'mcp_ptc_run_code' || (raw === 'call_mcp_tool' && params.ServerName === 'ptc')
+        blocks.push({ type: 'tool_use', name: ptc ? 'run_code' : raw, input: ptc ? (params.Arguments ?? params) : params })
+      }
+      const inp = Number(step.input_tokens) || 0
+      const cr = Number(step.cache_read_tokens) || 0
+      const op = (Number(step.output_tokens) || 0) + (Number(step.thinking_tokens) || 0)
+      usage.input += inp
+      usage.cacheRead += cr
+      usage.output += op
+      if (inp + cr > 0) context = inp + cr
+      turns += 1
+      if (content.trim() !== '') text = content
+      if (blocks.length === 0 && inp + cr + op === 0) return []
+      return [assistant(blocks, { input_tokens: inp, cache_read_input_tokens: cr, output_tokens: op })]
     },
     flush() {
       if (text.trim() === '') { text = ''; return [] }
@@ -403,9 +479,11 @@ const runTurn = (job, prompt, conversation, control, tr, deadline) =>
         delete env.PTC_MCP_SCOPE
         delete env.PTC_RUN_READONLY
       } else {
-        Object.assign(env, { PTC_MCP_CWD: cwd, PTC_MCP_SCOPE: `agy-${job.jobId ?? 'job'}`, PTC_RUN_READONLY: job.mode === 'work' ? '0' : '1' })
+        Object.assign(env, { PTC_MCP_CWD: cwd, PTC_MCP_SCOPE: `agy-${job.jobId ?? 'job'}`, PTC_RUN_READONLY: job.mode === 'work' ? '0' : '1', PTC_MCP_MAX_BYTES: '9500' })
       }
-      child = spawn(exe, argsOf(job, prompt, conversation), { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      const logFile = path.join(control?.files.dir ?? os.tmpdir(), `agy-cli-${process.pid}-${Date.now()}.log`)
+      turnLogs.push({ file: logFile, temp: !control })
+      child = spawn(exe, argsOf(job, prompt, conversation, logFile), { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (e) {
       resolve({ error: `agy 启动失败（${exe}）：${e?.message ?? e}` })
       return
@@ -478,6 +556,226 @@ export const stepsOf = conv => {
     return fs.readFileSync(file, 'utf8').split('\n').filter(l => l.trim() !== '').map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
   } catch { return [] }
 }
+
+export const matchConversation = (brainRoot, knownDirs, promptNeedle, readSteps = stepsOf) => {
+  const needle = String(promptNeedle ?? '').trim().slice(0, 200)
+  let entries = []
+  try { entries = fs.readdirSync(brainRoot, { withFileTypes: true }) } catch { return null }
+  for (const d of entries) {
+    if (!d.isDirectory() || knownDirs.has(d.name)) continue
+    const steps = readSteps(d.name)
+    const user = steps.find(st => st.type === 'USER_INPUT')
+    if (!user) continue
+    if (needle === '' || (typeof user.content === 'string' && user.content.includes(needle))) return d.name
+  }
+  return null
+}
+
+const INTERACTIVE_QUIET_MS = 1500
+const INTERACTIVE_ERROR_STALL_MS = 15_000
+
+export const evaluateInteractiveTurn = (steps, startStep, quietMs, errorStallMs = INTERACTIVE_ERROR_STALL_MS, exited = false) => {
+  const userStep = steps.find(st => st.step_index >= startStep && st.type === 'USER_INPUT')
+  if (!userStep) {
+    return exited ? { done: true, ok: false, error: 'agy 已退出，未记录本轮用户输入' } : { done: false }
+  }
+  const sinceUser = steps.filter(st => st.step_index > userStep.step_index)
+  if (sinceUser.length === 0) {
+    return exited ? { done: true, ok: false, error: 'agy 已退出，没有模型响应' } : { done: false }
+  }
+  const last = sinceUser[sinceUser.length - 1]
+  const isFinalCandidate =
+    last.source === 'MODEL' &&
+    last.type === 'PLANNER_RESPONSE' &&
+    last.status === 'DONE' &&
+    (!Array.isArray(last.tool_calls) || last.tool_calls.length === 0)
+  if (isFinalCandidate) {
+    if (exited || quietMs >= INTERACTIVE_QUIET_MS) {
+      return {
+        done: true,
+        ok: true,
+        text: typeof last.content === 'string' ? last.content : '',
+        interrupts: sinceUser.filter(isErrStep).length,
+      }
+    }
+    return { done: false }
+  }
+  if (isErrStep(last)) {
+    if (exited || quietMs >= errorStallMs) {
+      return { done: true, ok: false, error: String(last.error ?? last.content ?? 'agy interactive error') }
+    }
+    return { done: false }
+  }
+  return exited ? { done: true, ok: false, error: 'agy 已退出，本轮未完成' } : { done: false }
+}
+
+const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, startStep) =>
+  new Promise(resolve => {
+    const exe = agyExe()
+    const cwd = typeof job.cwd === 'string' && job.cwd !== '' ? job.cwd : process.cwd()
+    const brainRoot = path.join(home, '.gemini', 'antigravity-cli', 'brain')
+    const knownDirs = new Set()
+    if (!conversation) {
+      try {
+        for (const d of fs.readdirSync(brainRoot, { withFileTypes: true })) {
+          if (d.isDirectory()) knownDirs.add(d.name)
+        }
+      } catch {}
+    }
+    let child
+    try {
+      ensureTrustedWorkspace(cwd)
+      const env = { ...process.env }
+      if (job.ptc === false) {
+        delete env.PTC_MCP_CWD
+        delete env.PTC_MCP_SCOPE
+        delete env.PTC_RUN_READONLY
+      } else {
+        Object.assign(env, { PTC_MCP_CWD: cwd, PTC_MCP_SCOPE: `agy-${job.jobId ?? 'job'}`, PTC_RUN_READONLY: job.mode === 'work' ? '0' : '1', PTC_MCP_MAX_BYTES: '9500' })
+      }
+      const logFile = path.join(control?.files.dir ?? os.tmpdir(), `agy-cli-${process.pid}-${Date.now()}.log`)
+      turnLogs.push({ file: logFile, temp: !control })
+      const screenArgs = control ? ['--screen', path.join(control.files.dir, `agy-screen-${Date.now()}.log`)] : []
+      const ptyScript = path.join(here, 'agy-pty.py')
+      const agyArgs = interactiveArgsOf(job, prompt, conversation, logFile)
+      child = spawn('python', ['-I', ptyScript, '--cwd', cwd, ...screenArgs, '--', exe, ...agyArgs], {
+        cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (e) {
+      resolve({ error: `agy 交互模式启动失败（${exe}）：${e?.message ?? e}` })
+      return
+    }
+    if (control) { control.state.childPid = child.pid ?? null; control.state.phase = 'working'; control.write(true) }
+    let agyPid = null
+    let ptyBuf = ''
+    let stderr = ''
+    let convId = conversation || null
+    let cancelled = false
+    let timedOut = false
+    let ptyExited = false
+    let ptyExitCode = null
+    let settled = false
+    let killSent = false
+    let lastSig = ''
+    let lastChangeAt = Date.now()
+    const emittedSteps = new Set()
+    const emit = ev => {
+      control?.append(ev)
+      if (control) {
+        const blocks = ev.message.content
+        const tool = blocks.find(b => b.type === 'tool_use')
+        if (tool) control.state.lastTool = tool.name
+        const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('').trim()
+        if (text) control.state.lastText = text.slice(0, 600)
+        control.state.turns = tr.turns
+        control.state.outputTokens = tr.usage.output
+        control.state.contextTokens = tr.context
+        control.state.usage = { ...tr.usage }
+        control.write(false)
+      }
+    }
+    const stopChild = () => {
+      if (!killSent) {
+        killSent = true
+        try { child.stdin.write(JSON.stringify({ type: 'kill' }) + '\n') } catch {}
+      }
+      if (agyPid) killTree(agyPid)
+      killTree(child.pid)
+    }
+    const finishTurn = verdict => {
+      if (settled) return
+      settled = true
+      clearInterval(timer)
+      if (!ptyExited) {
+        if (!killSent) {
+          killSent = true
+          try { child.stdin.write(JSON.stringify({ type: 'kill' }) + '\n') } catch {}
+        }
+        setTimeout(() => {
+          if (!ptyExited) {
+            if (agyPid) killTree(agyPid)
+            killTree(child.pid)
+          }
+        }, 500).unref?.()
+      }
+      resolve({
+        code: verdict.ok ? 0 : (ptyExitCode ?? 1),
+        result: verdict.ok ? { status: 'SUCCESS', response: verdict.text } : { status: 'ERROR', error: verdict.error },
+        convId,
+        stderr,
+        cancelled,
+        timedOut,
+        tail: verdict.text ?? '',
+      })
+    }
+    const onPtyLine = line => {
+      if (line.trim() === '') return
+      let o
+      try { o = JSON.parse(line) } catch { return }
+      if (o.event === 'started' && typeof o.pid === 'number') {
+        agyPid = o.pid
+        if (control) { control.state.childPid = agyPid; control.write(true) }
+      } else if (o.event === 'exit') {
+        ptyExited = true
+        ptyExitCode = typeof o.code === 'number' ? o.code : 1
+      }
+    }
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', d => {
+      ptyBuf += d
+      let i
+      while ((i = ptyBuf.indexOf('\n')) >= 0) { onPtyLine(ptyBuf.slice(0, i)); ptyBuf = ptyBuf.slice(i + 1) }
+    })
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000) })
+    const tick = () => {
+      if (settled) return
+      if (!cancelled && control?.isCancelled()) { cancelled = true; stopChild(); finishTurn({ ok: false, error: 'cancelled' }); return }
+      if (!timedOut && Date.now() > deadline) { timedOut = true; stopChild(); finishTurn({ ok: false, error: 'timeout' }); return }
+      if (!convId) {
+        const found = matchConversation(brainRoot, knownDirs, prompt)
+        if (found) {
+          convId = found
+          lastChangeAt = Date.now()
+          if (control) { control.state.sessionId = convId; control.write(true) }
+        }
+      }
+      if (convId) {
+        const steps = stepsOf(convId)
+        const last = steps[steps.length - 1]
+        const sig = last ? `${steps.length}:${last.step_index}:${last.status}:${last.type}` : ''
+        if (sig !== lastSig) { lastSig = sig; lastChangeAt = Date.now() }
+        for (const step of steps) {
+          if (step.step_index < startStep || emittedSteps.has(step.step_index)) continue
+          if (control) {
+            const stepType = isErrStep(step) ? 'error_message' : step.type === 'PLANNER_RESPONSE' ? (step.tool_calls?.length ? 'tool' : 'agent_response') : ''
+            if (stepType) {
+              const next = nextRetryState(control.state.retry, { step_type: stepType })
+              if (next !== control.state.retry) { control.state.retry = next; control.write(true) }
+            }
+          }
+          if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE' && step.status === 'DONE') {
+            emittedSteps.add(step.step_index)
+            for (const ev of tr.onTranscriptStep(step)) emit(ev)
+          } else if (isErrStep(step)) {
+            emittedSteps.add(step.step_index)
+          }
+        }
+        const verdict = evaluateInteractiveTurn(steps, startStep, Date.now() - lastChangeAt, INTERACTIVE_ERROR_STALL_MS, ptyExited)
+        if (verdict.done) { finishTurn(verdict); return }
+      } else if (ptyExited) {
+        finishTurn({ ok: false, error: `agy 退出 ${ptyExitCode ?? 1}，未创建会话` })
+      }
+    }
+    const timer = setInterval(tick, 250)
+    child.on('error', e => { stderr += `\n${e?.message ?? e}`; ptyExited = true; tick() })
+    child.on('close', code => {
+      if (ptyBuf.trim() !== '') onPtyLine(ptyBuf)
+      ptyExited = true
+      if (ptyExitCode === null) ptyExitCode = code
+      tick()
+    })
+  })
 
 // 判定：agy 的 result 报了非成功，但它其实已经自己恢复并跑完这一轮。全部条件都要满足：
 // 1) 本轮（step_index >= startStep，即续跑起点之后）的最后一步是模型的回复，不是错误步骤；
@@ -557,16 +855,27 @@ const main = async () => {
     prompt = `任务说明较长，完整内容在这个文件里，先用读文件工具读完它，再严格按里面的要求执行：${file}`
   }
   const done = (value, code = 0) => {
-    const out = { ...value, ms: Date.now() - started, models: model ? [model] : null, usageParts: { ...tr.usage } }
+    let labels = []
+    for (const l of turnLogs) {
+      try { labels.push(...servedLabelsOf(fs.readFileSync(l.file, 'utf8'))) } catch {}
+      if (l.temp) try { fs.unlinkSync(l.file) } catch {}
+    }
+    labels = [...new Set(labels)]
+    const warn = modelCheckOf(model, labels)
+    if (warn) value = { ...value, modelWarning: warn, ...(typeof value.text === 'string' ? { text: `${warn}\n\n${value.text}` } : {}) }
+    const out = { ...value, ms: Date.now() - started, models: model ? [model] : null, servedModels: labels.length ? labels : null, usageParts: { ...tr.usage } }
     control?.finish(out)
     finish(out, code)
   }
   let lastText = ''
   let turnText = ''
   const notes = []
+  const interactive = isInteractiveMode(job)
   for (;;) {
     const startStep = stepsOf(conversation).length
-    const r = await runTurn(job, prompt, conversation, control, tr, deadline)
+    const r = await (interactive
+      ? runInteractiveTurn(job, prompt, conversation, control, tr, deadline, startStep)
+      : runTurn(job, prompt, conversation, control, tr, deadline))
     if (r.error) return done({ ok: false, error: r.error, sessionId: conversation }, 1)
     conversation = r.convId ?? conversation
     const res = r.result
