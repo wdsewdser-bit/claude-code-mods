@@ -81,19 +81,17 @@ const AGY_TOOL = 'mcp__delegate__delegate_agy'
 const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
 type AgyEffort = (typeof AGY_EFFORTS)[number]
 const isAgyEffort = (v: unknown): v is AgyEffort => typeof v === 'string' && (AGY_EFFORTS as readonly string[]).includes(v)
-/** '4h'（默认，Gemini 4 Hydrogen）/ '4a'（Gemini 4 Argon）/ '4n'（Gemini 4 Neon，想象力最高，做规划和创造性设计）/ '4c'（Gemini 4 Carbon，需 Ultra）/ agy models 里的完整模型名 → 实际模型名。 */
+/** '4h'（默认，Gemini 4 Hydrogen）/ '4c'（Gemini 4 Carbon，更难的活）/ '4n'（Gemini 4 Neon，最强，比 Carbon 便宜）/ agy models 里的完整模型名 → 实际模型名。Argon（4a）已停用。 */
 const agyModelOf = (wanted: unknown, effort: unknown): string | { error: string } => {
   const w = typeof wanted === 'string' && wanted.trim() !== '' ? wanted.trim().toLowerCase() : '4h'
   const ef: AgyEffort = isAgyEffort(effort) ? effort : effort === 'max' ? 'xhigh' : 'medium'
   if (w === '4h' || w === 'hydrogen') return `gemini-4-hydrogen-${ef}`
   // Neon：agy models 列出了 xhigh，但服务端拒绝 THINKING_LEVEL_XHIGH（2026-11-18 实测 400），封顶 high
   if (w === '4n' || w === 'neon') return `gemini-4-neon-${ef === 'xhigh' ? 'high' : ef}`
-  // Argon 只有 low / medium / high
-  if (w === '4a' || w === 'argon') return `gemini-4-argon-${ef === 'xhigh' ? 'high' : ef}`
-  // Carbon 要 Ultra 订阅（Pro 订阅的 agy models 里没有它），没有时 agy 会报错，原样返回给调用方
+  // Carbon 正在向 Pro 开放；agy models 还没列出时 agy 会报错，原样返回给调用方
   if (w === '4c' || w === 'carbon') return `gemini-4-carbon-${ef === 'xhigh' ? 'high' : ef}`
   if (/^[a-z0-9][a-z0-9.-]+$/.test(w) && w.includes('-')) return w
-  return { error: `delegate_agy 不认识模型「${String(wanted)}」：用 '4h'（默认）、'4a'、'4n'、'4c'（需 Ultra），或 agy models 列出的完整名称` }
+  return { error: `delegate_agy 不认识模型「${String(wanted)}」：用 '4h'（默认）、'4c'、'4n'，或 agy models 列出的完整名称` }
 }
 const agyLabel = (model: string, flags: { background: boolean; work: boolean }): string =>
   `AGY ${model}${flags.work ? ' · 可改文件' : ' · 只读'}${flags.background ? ' · 后台' : ''}`
@@ -250,21 +248,21 @@ const describeAgy = async ($: EngineInterface): Promise<void> => {
     await $.tool.register({
       name: 'delegate_agy',
       description:
-        '【agy 档】把执行活交给 Antigravity 订阅里的 Gemini（官方 agy CLI，无界面运行，不占 Claude 额度，也不占 DS 日额度）。日常执行默认用它（模型 4h = Gemini 4 Hydrogen）；更难的活传 model:"4a"（Gemini 4 Argon）；做计划、方案构思、创造性设计传 model:"4n"（Gemini 4 Neon，agy 里最强、想象力最高的一档，不当日常执行默认）。子代理是去掉 agy 默认提示词和内置工具的精简 agent，唯一工具是 ptc-run 的 run_code（和 DS 通道同一沙箱），在 cwd 下工作，做完返回最终报告和 agent ID（agy 会话 id，可 resume）。read 模式是只读沙箱（写文件、跑命令被硬拦）。返回末尾附 AGY 额度。',
+        '【agy 档】把执行活交给 Antigravity 订阅里的 Gemini（官方 agy CLI，无界面运行，不占 Claude 额度，也不占 DS 日额度）。日常执行默认用它（模型 4h = Gemini 4 Hydrogen）；更难的活传 model:"4c"（Gemini 4 Carbon）；最难的活、做计划、方案构思、创造性设计传 model:"4n"（Gemini 4 Neon，agy 里最强、想象力最高，且比 Carbon 便宜）。子代理是去掉 agy 默认提示词和内置工具的精简 agent，唯一工具是 ptc-run 的 run_code（和 DS 通道同一沙箱），在 cwd 下工作，做完返回最终报告和 agent ID（agy 会话 id，可 resume）。read 模式是只读沙箱（写文件、跑命令被硬拦）。返回末尾附 AGY 额度。',
       inputSchema: {
         type: 'object',
         properties: {
           task: { type: 'string', description: '自包含的任务说明' },
           model: {
             type: 'string',
-            description: "默认 '4h'（Gemini 4 Hydrogen），日常都用它；'4a'（Gemini 4 Argon）高一档，只在 4h 不稳或真正难的活用；'4n'（Gemini 4 Neon）agy 最强、想象力最高，用于计划和创造性的活；'4c'（Gemini 4 Carbon）要 Ultra 订阅，当前 Pro 订阅不可用；也可传 agy models 列出的完整模型名",
+            description: "默认 '4h'（Gemini 4 Hydrogen），日常都用它；'4c'（Gemini 4 Carbon）高一档，4h 不稳或真正难的活用；'4n'（Gemini 4 Neon）最强、想象力最高、比 Carbon 便宜，用于最难的活、计划和创造性设计；也可传 agy models 列出的完整模型名",
           },
           mode: { type: 'string', enum: ['read', 'work'], description: 'read 只读（默认）；work 可改文件和跑命令' },
           cwd: { type: 'string', description: '工作目录；不填用当前会话的' },
           effort: {
             type: 'string',
             enum: ['low', 'medium', 'high', 'xhigh'],
-            description: '思考强度，映射到模型档位（如 gemini-4-hydrogen-high），不填 medium；Argon 和 Neon 最高 high',
+            description: '思考强度，映射到模型档位（如 gemini-4-hydrogen-high），不填 medium；Neon 最高 high',
           },
           background: {
             type: 'boolean',
@@ -3286,18 +3284,6 @@ export const register: Register = on => {
         </Text>,
         <Text key="ap" color={usedColor(agyFive.used)}>
           {`${Math.round(agyFive.used)}%`}
-        </Text>,
-      )
-    }
-    // Argon 单独计额度，只有周窗口。
-    const argonWeek = agyQuota?.ok === true ? agyQuota.windows.find(w => w.label === 'Argon 本周') : undefined
-    if (argonWeek !== undefined) {
-      parts.push(
-        <Text key="ar" dimColor>
-          {' · Argon 周 '}
-        </Text>,
-        <Text key="arp" color={usedColor(argonWeek.used)}>
-          {`${Math.round(argonWeek.used)}%`}
         </Text>,
       )
     }
