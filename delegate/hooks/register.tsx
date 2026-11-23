@@ -1923,7 +1923,13 @@ const recoverJobs = async ($: EngineInterface, me: string): Promise<boolean> => 
 
 type DeliveryState = { pending: boolean; generation: number; nextNotifyAt: number }
 // 不等 submit 返回：面板刷新、别的会话、之后的请示都不该被它挡住。
+// 会话回合进行中（有工具批次、还没 Stop）时，计时器不抢着认领：认领后 submit 要等回合结束才送达，
+// 回合中途的 PostToolBatch 就再也看不到这条作业。留给 PostToolBatch 带进本回合；Stop 后计时器照常补发。
+// 超过 TURN_BUSY_MS 没有新的工具批次就视为回合已停（Stop 漏发也不会永远压住通知）。
+const TURN_BUSY_MS = 10 * 60_000
+const turnBusyUntil = new Map<string, number>()
 const kickRecovery = ($: EngineInterface, me: string, state: DeliveryState, fail: (error: unknown) => void): void => {
+  if (Date.now() < (turnBusyUntil.get(me) ?? 0)) return
   if (recoveryRunning(me)) return
   state.pending = false
   const retry = (): void => {
@@ -2584,13 +2590,24 @@ export const register: Register = on => {
   // 不必等回合结束后计时器的 prompt.submit。先占位（notified: true）再附上，计时器不会重发；
   // 只在有新作业结束（notifyGeneration 变了）时才扫一次作业表。
   let injectedGeneration = -1
+  on('classic.Stop', async ($, e, next) => {
+    if ((e as { agent_id?: unknown }).agent_id === undefined) {
+      try {
+        const me = await sessionOf($, SESSION_ID_WAIT_MS, false)
+        if (me !== undefined) turnBusyUntil.delete(me)
+      } catch {}
+    }
+    return next(e)
+  })
   on('classic.PostToolBatch', async ($, e, next) => {
     const result = await next(e)
-    if ((e as { agent_id?: unknown }).agent_id !== undefined || injectedGeneration === notifyGeneration) return result
+    if ((e as { agent_id?: unknown }).agent_id !== undefined) return result
     try {
-      injectedGeneration = notifyGeneration
       const me = await sessionOf($, SESSION_ID_WAIT_MS, false)
       if (me === undefined) return result
+      turnBusyUntil.set(me, Date.now() + TURN_BUSY_MS)
+      if (injectedGeneration === notifyGeneration) return result
+      injectedGeneration = notifyGeneration
       const ready = (await listJobs($))
         .filter(r => r.owner === me && r.background && r.notified === false && r.status !== 'running' && !ownJobs.has(r.jobId) && freshNotice(r))
         .slice(0, 3)
