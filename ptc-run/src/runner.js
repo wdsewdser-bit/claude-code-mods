@@ -8,6 +8,21 @@ let cwd = input.cwd || process.cwd();
 const MAX = input.maxChars || 8000;
 const NL = "\n";
 const WIN = process.platform === "win32";
+
+// Windows：沙箱及其 node 子孙进程的 child_process 默认 windowsHide:true。无控制台（detached）的脚本再起控制台程序时
+// 会新建控制台，Windows Terminal 是默认终端时就成了用户桌面上的可见窗口。补丁源码写到临时文件，经 NODE_OPTIONS 传给子孙。
+// Windows: default windowsHide:true for child_process here and in every descendant node process (via NODE_OPTIONS),
+// so console-less detached scripts don't pop visible Windows Terminal windows. Explicit windowsHide:false still wins.
+const HIDE_WINDOWS_SRC = "'use strict'\n// 经 NODE_OPTIONS=--require 注入 run_code 沙箱及其所有 node 子孙进程：child_process 调用默认 windowsHide:true。\n// 原因：Windows 上无控制台的进程（detached 启动的脚本）再起控制台程序时会新建控制台，\n// Windows Terminal 是默认终端时这个控制台会变成用户桌面上的可见窗口。显式传 windowsHide:false 仍然尊重。\n// Injected into the run_code sandbox and every descendant node process: default windowsHide:true for child_process\n// so console-less (detached) scripts don't pop visible Windows Terminal windows. Explicit windowsHide:false wins.\nif (process.platform === 'win32' && !globalThis.__ptcHideWindows) {\n  globalThis.__ptcHideWindows = true\n  const cp = require('child_process')\n  const util = require('util')\n  const isOpts = v => v !== null && typeof v === 'object' && !Array.isArray(v)\n  const adjust = args => {\n    args = args.slice()\n    while (args.length > 1 && args[args.length - 1] === undefined) args.pop()\n    const i = args.findIndex((v, k) => k > 0 && isOpts(v))\n    if (i !== -1) {\n      if (args[i].windowsHide === undefined) args[i] = { ...args[i], windowsHide: true }\n      return args\n    }\n    let at = args.length\n    while (at > 1 && typeof args[at - 1] === 'function') at--\n    if (at > 1 && args[at - 1] == null) args[at - 1] = { windowsHide: true }\n    else args.splice(Math.max(at, 1), 0, { windowsHide: true })\n    return args\n  }\n  for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {\n    const orig = cp[name]\n    if (typeof orig !== 'function') continue\n    const wrapped = function (...args) { return orig.apply(this, adjust(args)) }\n    const custom = orig[util.promisify.custom]\n    if (typeof custom === 'function') wrapped[util.promisify.custom] = function (...args) { return custom.apply(this, adjust(args)) }\n    cp[name] = wrapped\n  }\n  try { require('module').syncBuiltinESMExports() } catch {}\n}\n";
+if (WIN && input.readonly !== true) {
+  try {
+    const f = path.join(os.tmpdir(), "ptc-hide-windows-" + crypto.createHash("sha1").update(HIDE_WINDOWS_SRC).digest("hex").slice(0, 10) + ".cjs");
+    if (!fs.existsSync(f)) { const t = f + "." + process.pid + ".tmp"; fs.writeFileSync(t, HIDE_WINDOWS_SRC); fs.renameSync(t, f); }
+    require(f);
+    const cur = process.env.NODE_OPTIONS || "";
+    if (!cur.includes("ptc-hide-windows-")) process.env.NODE_OPTIONS = (cur ? cur + " " : "") + "--require \"" + f.replace(/\\/g, "/") + "\"";
+  } catch {}
+}
 // Read-only mode: started by src/broker.js under the Node permission model (no child processes, writes only in the
 // scope dir). rg runs through the broker; write/edit/replace/batch/bash/parallel/job_output are refused.
 const RO = input.readonly === true;
@@ -2135,7 +2150,9 @@ const SESSION_INDEX = SESSION_DIR ? path.join(SESSION_DIR, "index.json") : null;
 const LIB_FORMAT = '{"version":1,"functions":{"<name>":{"source":"(tools, ...args) => { ... }","doc":"one line"}}}';
 const libNotes = [];
 const libFuncs = new Map(); // name -> {fn, doc, scope, file}
-const libRead = (file) => { try { return fs.readFileSync(file, "utf8"); } catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR") return null; throw e; } };
+// 只读沙箱里本会话还没有库目录时，broker 不会把它加进读根，权限模型报 ERR_ACCESS_DENIED：等同于没有会话库，不提示。
+// In the read-only sandbox a session with no library dir yet lies outside the read roots: treat its library as absent.
+const libRead = (file) => { try { return fs.readFileSync(file, "utf8"); } catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR" || (e.code === "ERR_ACCESS_DENIED" && file === LIB_SESSION)) return null; throw e; } };
 const libCompile = (source) => { const fn = new Function("return (" + source + ")")(); return typeof fn === "function" ? fn : null; };
 const libWarn = (text) => { libNotes.push("[lib] " + text + "（程序照常运行）"); };
 // Session libraries of conversations nobody touched for 30 days go; at most one sweep a day, never a failure. Read-only
