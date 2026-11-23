@@ -216,7 +216,10 @@ const sessKey = String(input.sessionId || "").replace(/[^A-Za-z0-9_.-]/g, "_").r
 if (sessKey) { try { const d = path.join(path.dirname(libFile), "sessions", sessKey); if (fs.statSync(d).isDirectory()) addReadTree(d); } catch {} }
 const args = ["--permission", ...readRoots.map((p) => "--allow-fs-read=" + p), "--allow-fs-write=" + stateDir, "-e", boot];
 let child;
-try { child = cp.spawn(process.execPath, args, { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }); }
+// 权限模型下的只读子进程不预加载任何东西：继承的 NODE_OPTIONS（如沙箱的 --require 隐藏窗口补丁）会因读权限不足直接崩。
+// The permission-model child must not preload anything: an inherited NODE_OPTIONS --require would be denied and crash it.
+const childEnv = Object.assign({}, process.env); delete childEnv.NODE_OPTIONS;
+try { child = cp.spawn(process.execPath, args, { cwd, env: childEnv, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }); }
 catch (e) { fail("cannot start the restricted runner: " + String(e.message || e)); return; }
 const outB = [], errB = [];
 child.stdout.on("data", (d) => outB.push(d));
