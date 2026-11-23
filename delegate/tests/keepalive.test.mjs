@@ -274,6 +274,7 @@ test('AGY decideAgy：空闲 4 分钟触发，连续 2 次低命中或超过 max
     model: 'm',
     agentKind: 'read',
     mode: 'read',
+    contextTokens: 50000,
     startedAt: now - 5 * MIN,
     now: now - 3 * MIN,
   })

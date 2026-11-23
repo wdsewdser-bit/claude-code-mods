@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 // 中转站的提示缓存几分钟到几十分钟就失效：默认每 8 分钟续一次，3 小时后收手。
-export const DEFAULT_SETTINGS = { enabled: true, intervalMinutes: 15, minTokens: 60000, maxHours: 3 }
+export const DEFAULT_SETTINGS = { enabled: true, intervalMinutes: 15, minTokens: 60000, maxHours: 3, agyMinTokens: 20000, agyMaxHours: 1 }
 // 连续这么多次重放的缓存命中率都不到一半，就认为这条会话回不来了，删掉文件停止保活。
 export const MAX_LOW_HITS = 2
 export const MIN_HIT_RATE = 0.5
@@ -49,6 +49,9 @@ export const normalizeSettings = raw => {
     intervalMinutes: numOr(o.intervalMinutes, DEFAULT_SETTINGS.intervalMinutes, 1),
     minTokens: numOr(o.minTokens, DEFAULT_SETTINGS.minTokens, 0),
     maxHours: numOr(o.maxHours, DEFAULT_SETTINGS.maxHours, 0.01),
+    // AGY 单独设：上下文太小（agy 系统提示就约 9k）不保活；从最后一次真实使用算起，闲置超过 agyMaxHours 就停。
+    agyMinTokens: numOr(o.agyMinTokens, DEFAULT_SETTINGS.agyMinTokens, 0),
+    agyMaxHours: numOr(o.agyMaxHours, DEFAULT_SETTINGS.agyMaxHours, 0.01),
   }
 }
 
@@ -355,6 +358,7 @@ export const agySessionRecordOf = ({
   mode = 'read',
   ptc = true,
   interactive = false,
+  contextTokens = 0,
   startedAt,
   now = Date.now(),
   existing = null,
@@ -374,6 +378,7 @@ export const agySessionRecordOf = ({
     mode: mode === 'work' ? 'work' : 'read',
     ptc: ptc !== false,
     interactive: Boolean(interactive),
+    contextTokens: Number(contextTokens) > 0 ? Number(contextTokens) : 0,
     startedAt: start,
     lastActivityAt: now,
     lastReplayAt: null,
@@ -417,6 +422,8 @@ export const decideAgy = (session, settings, now = Date.now(), options = {}) => 
     return { action: 'drop', reason: 'no-activity' }
   }
   if (now - started > s.maxHours * 3_600_000) return { action: 'drop', reason: 'expired' }
+  if (now - last > s.agyMaxHours * 3_600_000) return { action: 'drop', reason: 'idle' }
+  if (Number(session?.contextTokens || 0) < s.agyMinTokens) return { action: 'drop', reason: 'small' }
   if (Number(session?.lowHits || 0) >= MAX_LOW_HITS) return { action: 'drop', reason: 'low-hit' }
   const intervalMs = Number.isFinite(Number(options?.intervalMs)) && Number(options.intervalMs) > 0
     ? Number(options.intervalMs)

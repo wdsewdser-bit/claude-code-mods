@@ -222,7 +222,12 @@ export const promptOf = (job, first) => {
 // ptc:false 选不带 ptc 的 native agent（对照组）；否则按模式选 work / read。
 export const agentKindOf = job => (job.ptc === false ? 'native' : job.mode === 'work' ? 'work' : 'read')
 
-export const isInteractiveMode = job => (job?.agyMode ?? process.env.DELEGATE_AGY_MODE) === 'interactive'
+// 开关优先级：作业字段 > 环境变量 > ~/.claude/delegate/agy.json 的 mode（MCP 宿主的环境改不了，用文件开）。
+export const agyModeFileOf = () => path.join(process.env.DELEGATE_AGY_CONFIG_DIR || path.join(home, '.claude', 'delegate'), 'agy.json')
+const agyModeFromFile = () => {
+  try { const o = JSON.parse(fs.readFileSync(agyModeFileOf(), 'utf8')); return typeof o?.mode === 'string' ? o.mode : undefined } catch { return undefined }
+}
+export const isInteractiveMode = job => (job?.agyMode ?? process.env.DELEGATE_AGY_MODE ?? agyModeFromFile()) === 'interactive'
 
 export const argsOf = (job, prompt, conversation, logFile) => {
   const kind = agentKindOf(job)
@@ -884,6 +889,7 @@ const main = async () => {
         mode: job.mode,
         ptc: job.ptc,
         interactive: isInteractiveMode(job),
+        contextTokens: tr.context,
         startedAt: started,
         now: Date.now(),
         existing,
