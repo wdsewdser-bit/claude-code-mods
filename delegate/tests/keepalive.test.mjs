@@ -23,6 +23,22 @@ import {
   sessionPathOf,
   summarizeLog,
   tokensOf,
+  afterAgyReplay,
+  agyIntervalMsOf,
+  agyLockPathOf,
+  agyLogEntryOf,
+  agySessionPathOf,
+  agySessionRecordOf,
+  agyUsageFromTranscript,
+  backupAgyDb,
+  decideAgy,
+  readAgySessionFile,
+  readAnySessionFile,
+  releaseAgyLock,
+  restoreAgyDb,
+  tryAcquireAgyLock,
+  waitForAgyLock,
+  writeAgySession,
 } from '../scripts/keepalive-lib.mjs'
 import { startKeepaliveProxy } from '../scripts/keepalive-proxy.mjs'
 
@@ -206,4 +222,131 @@ test('转发：流式原样传回，请求体存成 <jobId>.json，用量跟着�
     await proxy.close()
     await new Promise(done => upstream.close(done))
   }
+})
+
+test('AGY 保活记录读写与 resume 更新：保留 startedAt、刷新 lastActivityAt、清零 lowHits', () => {
+  const dir = tmp()
+  const rec1 = agySessionRecordOf({
+    conversationId: 'conv-123',
+    cwd: 'D:/work',
+    model: 'gemini-4-hydrogen-medium',
+    agentKind: 'work',
+    mode: 'work',
+    ptc: true,
+    interactive: true,
+    startedAt: now - 10 * MIN,
+    now: now - 5 * MIN,
+  })
+  const file = writeAgySession(dir, rec1)
+  assert.equal(file, agySessionPathOf(dir, 'conv-123'))
+  const loaded = readAgySessionFile(file)
+  assert.equal(loaded.kind, 'agy')
+  assert.equal(loaded.interactive, true)
+  assert.equal(readAnySessionFile(file)?.conversationId, 'conv-123')
+
+  const afterLow = afterAgyReplay(loaded, { cache_read: 100, input: 900, output: 5 }, now - 1 * MIN)
+  assert.equal(afterLow.lowHits, 1)
+  writeAgySession(dir, afterLow)
+
+  const resumed = agySessionRecordOf({
+    conversationId: 'conv-123',
+    cwd: 'D:/work',
+    model: 'gemini-4-hydrogen-medium',
+    agentKind: 'work',
+    mode: 'work',
+    ptc: true,
+    interactive: false,
+    startedAt: now,
+    now,
+    existing: afterLow,
+  })
+  assert.equal(resumed.startedAt, now - 10 * MIN)
+  assert.equal(resumed.lastActivityAt, now)
+  assert.equal(resumed.lowHits, 0)
+  assert.equal(resumed.interactive, false)
+})
+
+test('AGY decideAgy：空闲 4 分钟触发，连续 2 次低命中或超过 maxHours 停止', () => {
+  const settings = { enabled: true, intervalMinutes: 15, minTokens: 60000, maxHours: 3 }
+  const rec = agySessionRecordOf({
+    conversationId: 'conv-456',
+    cwd: 'D:/work',
+    model: 'm',
+    agentKind: 'read',
+    mode: 'read',
+    startedAt: now - 5 * MIN,
+    now: now - 3 * MIN,
+  })
+  assert.deepEqual(decideAgy(rec, settings, now), { action: 'skip', reason: 'running' })
+  assert.deepEqual(decideAgy(rec, settings, now, { force: true }), { action: 'replay', reason: 'ok' })
+
+  const idle4m = { ...rec, lastActivityAt: now - 4 * MIN }
+  assert.deepEqual(decideAgy(idle4m, settings, now), { action: 'replay', reason: 'ok' })
+
+  const fresh = { ...idle4m, lastReplayAt: now - 2 * MIN }
+  assert.deepEqual(decideAgy(fresh, settings, now), { action: 'skip', reason: 'fresh' })
+  assert.deepEqual(decideAgy(fresh, settings, now + 2 * MIN), { action: 'replay', reason: 'ok' })
+
+  const low2 = { ...idle4m, lowHits: 2 }
+  assert.deepEqual(decideAgy(low2, settings, now), { action: 'drop', reason: 'low-hit' })
+
+  const expired = { ...idle4m, startedAt: now - 3 * 3_600_000 - 1 }
+  assert.deepEqual(decideAgy(expired, settings, now), { action: 'drop', reason: 'expired' })
+
+  assert.equal(agyIntervalMsOf({ DELEGATE_AGY_KEEPALIVE_INTERVAL_MS: '60000' }), 60000)
+})
+
+test('AGY transcript_full 用量提取、afterAgyReplay 与 log 结构', () => {
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', content: 'KEEPALIVE 只回复 K' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 200, cache_read_tokens: 8000, output_tokens: 3 },
+  ]
+  const usage = agyUsageFromTranscript(steps, 0)
+  assert.deepEqual(usage, { cache_read: 8000, input: 200, output: 3 })
+  const entry = agyLogEntryOf({ conversationId: 'c1', model: 'm1', ok: true, usage, now })
+  assert.equal(entry.kind, 'agy')
+  assert.equal(entry.cache_read, 8000)
+  assert.equal(entry.input, 200)
+  assert.equal(entry.output, 3)
+  assert.ok(entry.hitRate > 0.9)
+
+  const s1 = afterAgyReplay({ lowHits: 1 }, { cache_read: 8000, input: 200, output: 3 }, now)
+  assert.equal(s1.lowHits, 0)
+  const s2 = afterAgyReplay(s1, { cache_read: 100, input: 900, output: 3 }, now)
+  assert.equal(s2.lowHits, 1)
+  const s3 = afterAgyReplay(s2, { cache_read: 100, input: 900, output: 3 }, now)
+  assert.equal(s3.lowHits, 2)
+})
+
+test('AGY db 备份与回滚：恢复原 db 并清理新产生的 wal/shm', () => {
+  const convDir = tmp()
+  const bakDir = tmp()
+  const id = 'conv-db-1'
+  fs.writeFileSync(path.join(convDir, `${id}.db`), 'ORIG_DB')
+  const existed = backupAgyDb(convDir, id, bakDir)
+  assert.deepEqual(existed, { '.db': true, '.db-wal': false, '.db-shm': false })
+
+  fs.writeFileSync(path.join(convDir, `${id}.db`), 'DIRTY_DB')
+  fs.writeFileSync(path.join(convDir, `${id}.db-wal`), 'WAL')
+  fs.writeFileSync(path.join(convDir, `${id}.db-shm`), 'SHM')
+
+  restoreAgyDb(convDir, id, bakDir, existed)
+  assert.equal(fs.readFileSync(path.join(convDir, `${id}.db`), 'utf8'), 'ORIG_DB')
+  assert.equal(fs.existsSync(path.join(convDir, `${id}.db-wal`)), false)
+  assert.equal(fs.existsSync(path.join(convDir, `${id}.db-shm`)), false)
+})
+
+test('AGY 互斥锁：占用中不可重复获取，死进程锁自动清理，release 后可获取', async () => {
+  const dir = tmp()
+  const id = 'conv-lock-1'
+  const a1 = tryAcquireAgyLock(dir, id, 'keepalive', now)
+  assert.equal(a1.acquired, true)
+  releaseAgyLock(dir, id)
+
+  // 写入一个不存在的 pid 模拟崩溃遗留锁
+  fs.writeFileSync(agyLockPathOf(dir, id), JSON.stringify({ pid: 99999999, role: 'keepalive', at: now }))
+  const acquired = await waitForAgyLock(dir, id, 'job', 2000, 20)
+  assert.equal(acquired, true)
+  releaseAgyLock(dir, id)
+  assert.equal(fs.existsSync(agyLockPathOf(dir, id)), false)
 })

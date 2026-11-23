@@ -10,6 +10,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { hardRules, reportRules } from './ptc-rules.mjs'
 import { fileURLToPath } from 'node:url'
+import { agySessionPathOf, agySessionRecordOf, keepaliveRootOf, readAgySessionFile, releaseAgyLock, waitForAgyLock, writeAgySession } from './keepalive-lib.mjs'
+import { spawnDaemon as spawnKeepaliveDaemon } from './keepalive.mjs'
 
 // 由 launch.mjs 脱离插件进程树启动时：任务在 --input 文件里（附带宿主的环境变量），最终结果另写一份到 --reply 文件。
 // 这样插件热重载、宿主退出都杀不到 runner。直接用 stdin 启动的老方式照旧可用。
@@ -189,7 +191,7 @@ export const agentFileOf = kind => {
 }
 
 // ptc 服务器全局注册一次（~/.gemini/config/mcp_config.json，IDE 和 CLI 共用）；已注册且路径相同就不动。
-const ensurePtcServer = () => {
+export const ensurePtcServer = () => {
   const file = path.join(home, '.gemini', 'config', 'mcp_config.json')
   let cfg = {}
   try { cfg = JSON.parse(fs.readFileSync(file, 'utf8') || '{}') } catch {}
@@ -200,7 +202,7 @@ const ensurePtcServer = () => {
   if (run.status !== 0) throw new Error(`agy mcp add 失败：${String(run.stderr || run.stdout).trim().slice(-200)}`)
 }
 
-const ensureAgent = kind => {
+export const ensureAgent = kind => {
   const file = path.join(AGENTS_DIR, AGENTS[kind].name, 'agent.md')
   const want = agentFileOf(kind)
   let have = ''
@@ -457,7 +459,7 @@ const createControl = (jobId, job) => {
   }
 }
 
-const killTree = pid => {
+export const killTree = pid => {
   if (!pid) return
   try {
     if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true })
@@ -572,7 +574,7 @@ export const matchConversation = (brainRoot, knownDirs, promptNeedle, readSteps 
 }
 
 const INTERACTIVE_QUIET_MS = 1500
-const INTERACTIVE_ERROR_STALL_MS = 15_000
+export const INTERACTIVE_ERROR_STALL_MS = 15_000
 
 export const evaluateInteractiveTurn = (steps, startStep, quietMs, errorStallMs = INTERACTIVE_ERROR_STALL_MS, exited = false) => {
   const userStep = steps.find(st => st.step_index >= startStep && st.type === 'USER_INPUT')
@@ -609,7 +611,7 @@ export const evaluateInteractiveTurn = (steps, startStep, quietMs, errorStallMs 
   return exited ? { done: true, ok: false, error: 'agy 已退出，本轮未完成' } : { done: false }
 }
 
-const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, startStep) =>
+const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, startLine = 0) =>
   new Promise(resolve => {
     const exe = agyExe()
     const cwd = typeof job.cwd === 'string' && job.cwd !== '' ? job.cwd : process.cwd()
@@ -742,11 +744,14 @@ const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, st
       }
       if (convId) {
         const steps = stepsOf(convId)
-        const last = steps[steps.length - 1]
-        const sig = last ? `${steps.length}:${last.step_index}:${last.status}:${last.type}` : ''
+        const turnSteps = steps.slice(startLine)
+        const last = turnSteps[turnSteps.length - 1]
+        const sig = last ? `${turnSteps.length}:${last.step_index}:${last.status}:${last.type}` : ''
         if (sig !== lastSig) { lastSig = sig; lastChangeAt = Date.now() }
-        for (const step of steps) {
-          if (step.step_index < startStep || emittedSteps.has(step.step_index)) continue
+        for (let i = 0; i < turnSteps.length; i += 1) {
+          const step = turnSteps[i]
+          const absIndex = startLine + i
+          if (emittedSteps.has(absIndex)) continue
           if (control) {
             const stepType = isErrStep(step) ? 'error_message' : step.type === 'PLANNER_RESPONSE' ? (step.tool_calls?.length ? 'tool' : 'agent_response') : ''
             if (stepType) {
@@ -755,13 +760,13 @@ const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, st
             }
           }
           if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE' && step.status === 'DONE') {
-            emittedSteps.add(step.step_index)
+            emittedSteps.add(absIndex)
             for (const ev of tr.onTranscriptStep(step)) emit(ev)
           } else if (isErrStep(step)) {
-            emittedSteps.add(step.step_index)
+            emittedSteps.add(absIndex)
           }
         }
-        const verdict = evaluateInteractiveTurn(steps, startStep, Date.now() - lastChangeAt, INTERACTIVE_ERROR_STALL_MS, ptyExited)
+        const verdict = evaluateInteractiveTurn(turnSteps, 0, Date.now() - lastChangeAt, INTERACTIVE_ERROR_STALL_MS, ptyExited)
         if (verdict.done) { finishTurn(verdict); return }
       } else if (ptyExited) {
         finishTurn({ ok: false, error: `agy 退出 ${ptyExitCode ?? 1}，未创建会话` })
@@ -834,7 +839,7 @@ const main = async () => {
         const cut = chunk.lastIndexOf('\n')
         if (cut >= 0) {
           for (const line of chunk.slice(0, cut).split('\n')) {
-            try { const o = JSON.parse(line); if (typeof o.thinking === 'string' && o.thinking.trim() !== '') thoughts.set(o.step_index, o.thinking) } catch {}
+            try { const o = JSON.parse(line); if (Number.isFinite(Number(o.step_index))) thoughts.set(o.step_index, typeof o.thinking === 'string' && o.thinking.trim() !== '' ? o.thinking : '') } catch {}
           }
           tOffset += Buffer.byteLength(chunk.slice(0, cut + 1))
         }
@@ -847,7 +852,20 @@ const main = async () => {
   try { ensureAgent(agentKindOf(job)); if (job.ptc !== false) ensurePtcServer() } catch (e) {
     return finish({ ok: false, error: `准备 agy 自定义 agent / ptc 服务器失败：${e?.message ?? e}` }, 1)
   }
+  const kaRoot = keepaliveRootOf()
   let conversation = job.resume ? String(job.resume) : null
+  let lockedConv = null
+  const releaseLock = () => {
+    if (lockedConv) {
+      releaseAgyLock(kaRoot, lockedConv)
+      lockedConv = null
+    }
+  }
+  if (conversation) {
+    await waitForAgyLock(kaRoot, conversation, 'job')
+    lockedConv = conversation
+    process.on('exit', releaseLock)
+  }
   let prompt = promptOf(job, !conversation)
   if (prompt.length > ARG_MAX) {
     const file = path.join(control?.files.dir ?? os.tmpdir(), `task-${Date.now()}.md`)
@@ -855,6 +873,27 @@ const main = async () => {
     prompt = `任务说明较长，完整内容在这个文件里，先用读文件工具读完它，再严格按里面的要求执行：${file}`
   }
   const done = (value, code = 0) => {
+    if (value?.ok === true && conversation) {
+      const cwd = typeof job.cwd === 'string' && job.cwd !== '' ? job.cwd : process.cwd()
+      const existing = readAgySessionFile(agySessionPathOf(kaRoot, conversation))
+      const rec = agySessionRecordOf({
+        conversationId: conversation,
+        cwd,
+        model,
+        agentKind: agentKindOf(job),
+        mode: job.mode,
+        ptc: job.ptc,
+        interactive: isInteractiveMode(job),
+        startedAt: started,
+        now: Date.now(),
+        existing,
+      })
+      writeAgySession(kaRoot, rec)
+      releaseLock()
+      try { spawnKeepaliveDaemon(kaRoot) } catch {}
+    } else {
+      releaseLock()
+    }
     let labels = []
     for (const l of turnLogs) {
       try { labels.push(...servedLabelsOf(fs.readFileSync(l.file, 'utf8'))) } catch {}
@@ -872,14 +911,14 @@ const main = async () => {
   const notes = []
   const interactive = isInteractiveMode(job)
   for (;;) {
-    const startStep = stepsOf(conversation).length
+    const startLine = stepsOf(conversation).length
     const r = await (interactive
-      ? runInteractiveTurn(job, prompt, conversation, control, tr, deadline, startStep)
+      ? runInteractiveTurn(job, prompt, conversation, control, tr, deadline, startLine)
       : runTurn(job, prompt, conversation, control, tr, deadline))
     if (r.error) return done({ ok: false, error: r.error, sessionId: conversation }, 1)
     conversation = r.convId ?? conversation
     const res = r.result
-    const recovered = res && res.status !== 'SUCCESS' ? recoveredTurn(stepsOf(conversation), startStep, res, Boolean(r.cancelled || r.timedOut || control?.isCancelled())) : null
+    const recovered = res && res.status !== 'SUCCESS' ? recoveredTurn(stepsOf(conversation).slice(startLine), 0, res, Boolean(r.cancelled || r.timedOut || control?.isCancelled())) : null
     if (recovered) notes.push(`本轮中途断流 ${recovered.interrupts} 次，agy 已自动恢复并跑完（agy 报的错误：${res.error}）`)
     // agy 有时在回复前带一段空的结构化输出 "{}"，去掉。
     turnText = (typeof res?.response === 'string' ? res.response : (r.tail ?? tr.text)).replace(/^\s*\{\}\s*/, '')
@@ -895,7 +934,7 @@ const main = async () => {
       let err = String(r.stderr ?? '').replace(/\s+/g, ' ').trim().slice(-400)
       // 找不到 agy.exe 时 agyExe 退回裸名 'agy'，报错只剩一句 ENOENT：点明查的路径和常见原因。
       if (/ENOENT/.test(err) && agyExe() === 'agy') err += `（没找到 ${path.join(process.env.LOCALAPPDATA ?? '%LOCALAPPDATA%', 'agy', 'bin', 'agy.exe')}：runner 若在 Claude 应用包外启动就看不到包内的 AppData）`
-      return done({ ok: false, error: `${typeof why === 'string' ? why : JSON.stringify(why)}${err ? `：${err}` : ''}${retrySuffix(stepsOf(conversation), startStep)}`, text: fallbackText, sessionId: conversation, turns: tr.turns, terminal: terminalOf(fallbackText) }, 1)
+      return done({ ok: false, error: `${typeof why === 'string' ? why : JSON.stringify(why)}${err ? `：${err}` : ''}${retrySuffix(stepsOf(conversation).slice(startLine), 0)}`, text: fallbackText, sessionId: conversation, turns: tr.turns, terminal: terminalOf(fallbackText) }, 1)
     }
     if (turnText.trim() === '') {
       return done({ ok: false, error: 'agy 这一轮结束了但没有给出最终回复（可能是工具被拒或中途停下）；用 delegate_status 看事件，或 resume 让它补报告', sessionId: conversation, turns: tr.turns }, 1)

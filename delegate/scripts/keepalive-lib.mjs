@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS = { enabled: true, intervalMinutes: 15, minTokens:
 // 连续这么多次重放的缓存命中率都不到一半，就认为这条会话回不来了，删掉文件停止保活。
 export const MAX_LOW_HITS = 2
 export const MIN_HIT_RATE = 0.5
+// AGY 的隐式缓存按块命中，保活这一轮自身的新输入也计入分母，短会话正常也只有四五成：低于三成才算没命中。
+export const AGY_MIN_HIT_RATE = 0.3
 // 面板算账用的单价（美元/百万 token）：缓存读 $0.02、输入 $0.4、输出 $2。
 export const PRICE_PER_MILLION = { cacheRead: 0.02, input: 0.4, output: 2 }
 
@@ -328,4 +330,251 @@ export const mergeSessionUsage = (root, jobId, usage, now = Date.now()) => {
   const next = { ...session, usage: mergeUsage(session.usage, usage), usageAt: now }
 
   return writeSession(root, next)
+}
+
+// ── AGY 回滚式缓存保活 ────────────────────────────────────────────────────
+export const AGY_KEEPALIVE_INTERVAL_MS = 4 * 60_000
+
+export const agyIntervalMsOf = (env = process.env) => {
+  const ms = Number(env?.DELEGATE_AGY_KEEPALIVE_INTERVAL_MS)
+  if (Number.isFinite(ms) && ms >= 1000) return ms
+  const mins = Number(env?.DELEGATE_AGY_KEEPALIVE_INTERVAL_MINUTES)
+  if (Number.isFinite(mins) && mins > 0) return mins * 60_000
+
+  return AGY_KEEPALIVE_INTERVAL_MS
+}
+
+export const agySessionPathOf = (root, conversationId) => path.join(root, `agy-${jobIdOf(conversationId)}.json`)
+export const agyLockPathOf = (root, conversationId) => path.join(root, `agy-${jobIdOf(conversationId)}.lock`)
+
+export const agySessionRecordOf = ({
+  conversationId,
+  cwd = '',
+  model = '',
+  agentKind = 'read',
+  mode = 'read',
+  ptc = true,
+  interactive = false,
+  startedAt,
+  now = Date.now(),
+  existing = null,
+}) => {
+  const prevStart = Number(existing?.startedAt)
+  const start = Number.isFinite(prevStart) && prevStart > 0
+    ? prevStart
+    : (Number.isFinite(Number(startedAt)) && Number(startedAt) > 0 ? Number(startedAt) : now)
+
+  return {
+    kind: 'agy',
+    jobId: `agy-${jobIdOf(conversationId)}`,
+    conversationId: String(conversationId),
+    cwd: typeof cwd === 'string' ? cwd : '',
+    model: typeof model === 'string' ? model : '',
+    agentKind: typeof agentKind === 'string' && agentKind !== '' ? agentKind : 'read',
+    mode: mode === 'work' ? 'work' : 'read',
+    ptc: ptc !== false,
+    interactive: Boolean(interactive),
+    startedAt: start,
+    lastActivityAt: now,
+    lastReplayAt: null,
+    lowHits: 0,
+  }
+}
+
+export const readAgySessionFile = file => {
+  try {
+    const o = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!isRecord(o) || o.kind !== 'agy' || typeof o.conversationId !== 'string' || o.conversationId.trim() === '') return undefined
+
+    return o
+  } catch {
+    return undefined
+  }
+}
+
+export const readAnySessionFile = file => readAgySessionFile(file) ?? readSessionFile(file)
+
+export const writeAgySession = (root, record) => {
+  try {
+    fs.mkdirSync(root, { recursive: true })
+    const file = agySessionPathOf(root, record.conversationId)
+    const tmp = `${file}.tmp-${process.pid}`
+    fs.writeFileSync(tmp, JSON.stringify(record))
+    fs.renameSync(tmp, file)
+
+    return file
+  } catch {
+    return undefined
+  }
+}
+
+export const decideAgy = (session, settings, now = Date.now(), options = {}) => {
+  const s = normalizeSettings(settings)
+  if (!s.enabled) return { action: 'skip', reason: 'disabled' }
+  const started = Number(session?.startedAt)
+  const last = Number(session?.lastActivityAt)
+  if (!Number.isFinite(started) || started <= 0 || !Number.isFinite(last) || last <= 0) {
+    return { action: 'drop', reason: 'no-activity' }
+  }
+  if (now - started > s.maxHours * 3_600_000) return { action: 'drop', reason: 'expired' }
+  if (Number(session?.lowHits || 0) >= MAX_LOW_HITS) return { action: 'drop', reason: 'low-hit' }
+  const intervalMs = Number.isFinite(Number(options?.intervalMs)) && Number(options.intervalMs) > 0
+    ? Number(options.intervalMs)
+    : AGY_KEEPALIVE_INTERVAL_MS
+  if (now - last < intervalMs && options?.force !== true) return { action: 'skip', reason: 'running' }
+  const replayed = Number(session?.lastReplayAt)
+  if (Number.isFinite(replayed) && now - replayed < intervalMs && options?.force !== true) {
+    return { action: 'skip', reason: 'fresh' }
+  }
+
+  return { action: 'replay', reason: 'ok' }
+}
+
+export const afterAgyReplay = (session, usage, now = Date.now()) => {
+  const hasUsage = isRecord(usage) && (finite(usage.cache_read ?? usage.cache_read_tokens) || finite(usage.input ?? usage.input_tokens))
+  const cacheRead = hasUsage ? Number(usage.cache_read ?? usage.cache_read_tokens ?? 0) : 0
+  const input = hasUsage ? Number(usage.input ?? usage.input_tokens ?? 0) : 0
+  const output = hasUsage ? Number(usage.output ?? usage.output_tokens ?? 0) : 0
+  const rate = hasUsage ? hitRate({ cache_read_input_tokens: cacheRead, input_tokens: input }) : null
+  const lowHits = rate === null ? Number(session?.lowHits || 0) : rate < AGY_MIN_HIT_RATE ? Number(session?.lowHits || 0) + 1 : 0
+
+  return {
+    ...session,
+    lastReplayAt: now,
+    lowHits,
+    replayUsage: hasUsage ? { cache_read: cacheRead, input, output } : null,
+  }
+}
+
+export const agyLogEntryOf = ({ conversationId, model, ok, usage, error, now = Date.now() }) => {
+  const u = isRecord(usage) ? usage : {}
+  const cache_read = Number(u.cache_read ?? u.cache_read_tokens ?? 0)
+  const input = Number(u.input ?? u.input_tokens ?? 0)
+  const output = Number(u.output ?? u.output_tokens ?? 0)
+  const rate = hitRate({ cache_read_input_tokens: cache_read, input_tokens: input })
+
+  return {
+    at: now,
+    kind: 'agy',
+    jobId: `agy-${jobIdOf(conversationId)}`,
+    conversationId: String(conversationId),
+    model: typeof model === 'string' ? model : '',
+    ok: Boolean(ok),
+    cache_read,
+    input,
+    output,
+    hitRate: rate,
+    usd: Number(costOf({ cache_read_input_tokens: cache_read, input_tokens: input, output_tokens: output }).toFixed(6)),
+    ...(error === undefined ? {} : { error }),
+  }
+}
+
+export const agyUsageFromTranscript = (steps, startLine = 0) => {
+  if (!Array.isArray(steps) || steps.length === 0) return undefined
+  const slice = Number.isFinite(Number(startLine)) && Number(startLine) > 0 ? steps.slice(Number(startLine)) : steps
+  for (let i = slice.length - 1; i >= 0; i -= 1) {
+    const st = slice[i]
+    if (!isRecord(st)) continue
+    if (finite(st.cache_read_tokens) || finite(st.input_tokens)) {
+      return {
+        cache_read: Number(st.cache_read_tokens || 0),
+        input: Number(st.input_tokens || 0),
+        output: Number(st.output_tokens || 0),
+      }
+    }
+  }
+
+  return undefined
+}
+
+export const isPidAlive = pid => {
+  if (!Number.isFinite(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+
+    return true
+  } catch (e) {
+    return e?.code === 'EPERM'
+  }
+}
+
+export const tryAcquireAgyLock = (root, conversationId, role = 'keepalive', now = Date.now()) => {
+  const file = agyLockPathOf(root, conversationId)
+  fs.mkdirSync(root, { recursive: true })
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const fd = fs.openSync(file, 'wx')
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, role, at: now }))
+      fs.closeSync(fd)
+
+      return { acquired: true }
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return { acquired: false }
+      let owner = null
+      try {
+        owner = JSON.parse(fs.readFileSync(file, 'utf8'))
+      } catch {}
+      const ownerPid = Number(owner?.pid)
+      if (isPidAlive(ownerPid)) {
+        if (ownerPid === process.pid) return { acquired: true }
+
+        return { acquired: false, owner }
+      }
+      try {
+        fs.unlinkSync(file)
+      } catch {}
+    }
+  }
+
+  return { acquired: false }
+}
+
+export const releaseAgyLock = (root, conversationId) => {
+  const file = agyLockPathOf(root, conversationId)
+  try {
+    const owner = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (Number(owner?.pid) === process.pid) fs.unlinkSync(file)
+  } catch {}
+}
+
+export const waitForAgyLock = async (root, conversationId, role = 'job', timeoutMs = 120_000, pollMs = 250) => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const res = tryAcquireAgyLock(root, conversationId, role)
+    if (res.acquired) return true
+    if (Date.now() >= deadline) return false
+    await new Promise(done => setTimeout(done, pollMs))
+  }
+}
+
+const DB_SUFFIXES = ['.db', '.db-wal', '.db-shm']
+
+export const backupAgyDb = (convDir, conversationId, backupDir) => {
+  const id = String(conversationId)
+  const mainFile = path.join(convDir, `${id}.db`)
+  if (!fs.existsSync(mainFile)) throw new Error(`agy 会话数据库不存在：${mainFile}`)
+  fs.mkdirSync(backupDir, { recursive: true })
+  const existed = {}
+  for (const suf of DB_SUFFIXES) {
+    const src = path.join(convDir, `${id}${suf}`)
+    existed[suf] = fs.existsSync(src)
+    if (existed[suf]) fs.copyFileSync(src, path.join(backupDir, `${id}${suf}`))
+  }
+
+  return existed
+}
+
+export const restoreAgyDb = (convDir, conversationId, backupDir, existed) => {
+  const id = String(conversationId)
+  for (const suf of DB_SUFFIXES) {
+    const dst = path.join(convDir, `${id}${suf}`)
+    const bak = path.join(backupDir, `${id}${suf}`)
+    if (existed?.[suf]) {
+      fs.copyFileSync(bak, dst)
+    } else {
+      try {
+        fs.rmSync(dst, { force: true })
+      } catch {}
+    }
+  }
 }

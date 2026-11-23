@@ -376,3 +376,25 @@ test('agy-pty.py ConPTY 宿主支持启动、input+\\r、screen 日志与 kill �
     assert.match(fs.readFileSync(screen, 'utf8'), /ECHO:ping-123/)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('保活回滚后 transcript_full 含重复 step_index 时，按 startLine 切片仍只取本轮新步骤', () => {
+  const steps = [
+    // 第一轮真实对话
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'first' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'first ok' },
+    // 一次保活追加（随后 db 被回滚，所以下一轮真实对话仍从 step_index 2 开始）
+    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'KEEPALIVE 只回复 K' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'K' },
+  ]
+  const startLine = steps.length
+  const withNewTurn = [
+    ...steps,
+    { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'real resume' },
+    { step_index: 3, type: 'ERROR_MESSAGE', error: 'net err' },
+    { step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'resume ok' },
+  ]
+  const verdict = evaluateInteractiveTurn(withNewTurn.slice(startLine), 0, 1500)
+  assert.deepEqual(verdict, { done: true, ok: true, text: 'resume ok', interrupts: 1 })
+  const rec = recoveredTurn(withNewTurn.slice(startLine), 0, { status: 'ERROR', error: 'net err' })
+  assert.deepEqual(rec, { interrupts: 1 })
+})
