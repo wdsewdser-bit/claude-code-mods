@@ -247,7 +247,8 @@ export const interactiveArgsOf = (job, prompt, conversation, logFile) => {
   if (typeof job.model === 'string' && job.model !== '') args.push('--model', job.model)
   if (conversation) args.push('--conversation', conversation)
   if (logFile) args.push('--log-file', logFile)
-  args.push('-i', prompt)
+  // 续跑（--conversation）时不带 -i：agy 启动时异步加载会话流，-i 会在加载完成前触发 HandleUserInput 从而分叉新会话。
+  if (prompt && !conversation) args.push('-i', prompt)
   return args
 }
 
@@ -502,6 +503,7 @@ const runTurn = (job, prompt, conversation, control, tr, deadline) =>
     let convId = conversation || null
     let cancelled = false
     let timedOut = false
+    let settled = false
     const emit = ev => {
       control?.append(ev)
       if (control) {
@@ -527,6 +529,16 @@ const runTurn = (job, prompt, conversation, control, tr, deadline) =>
         if (next !== control.state.retry) { control.state.retry = next; control.write(true) }
       }
       if (o.event === 'init' && typeof o.conversation_id === 'string') {
+        const forked = detectResumeFork(conversation, { initConvId: o.conversation_id })
+        if (forked) {
+          if (!settled) {
+            settled = true
+            clearInterval(timer)
+            killTree(child.pid)
+            resolve({ error: resumeForkErrorOf(forked), convId: conversation })
+          }
+          return
+        }
         convId = o.conversation_id
         if (control) { control.state.sessionId = convId; control.write(true) }
       }
@@ -547,8 +559,11 @@ const runTurn = (job, prompt, conversation, control, tr, deadline) =>
     }, POLL_MS)
     child.on('error', e => { stderr += `\n${e?.message ?? e}` })
     child.on('close', code => {
+      if (settled) return
       clearInterval(timer)
       if (buf.trim() !== '') onLine(buf)
+      if (settled) return
+      settled = true
       const tail = tr.text
       for (const ev of tr.flush()) emit(ev)
       resolve({ code, result, convId, stderr, cancelled, timedOut, tail })
@@ -577,6 +592,21 @@ export const matchConversation = (brainRoot, knownDirs, promptNeedle, readSteps 
   }
   return null
 }
+
+export const resumeForkErrorOf = newId => `resume failed: agy started a new conversation ${newId}; the original context was not carried over`
+
+export const detectResumeFork = (requestedConvId, { initConvId, brainRoot, knownDirs, prompt, readSteps = stepsOf } = {}) => {
+  if (!requestedConvId) return null
+  if (typeof initConvId === 'string' && initConvId !== '' && initConvId !== requestedConvId) return initConvId
+  if (brainRoot && knownDirs) {
+    const found = matchConversation(brainRoot, knownDirs, prompt, readSteps)
+    if (found && found !== requestedConvId) return found
+  }
+  return null
+}
+
+export const isAgyResumeReady = (logText, convId) =>
+  Boolean(convId && typeof logText === 'string' && logText.includes(`Starting conversation update stream for ${convId}`) && logText.includes('Full redraw completed'))
 
 const INTERACTIVE_QUIET_MS = 1500
 export const INTERACTIVE_ERROR_STALL_MS = 15_000
@@ -622,14 +652,13 @@ const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, st
     const cwd = typeof job.cwd === 'string' && job.cwd !== '' ? job.cwd : process.cwd()
     const brainRoot = path.join(home, '.gemini', 'antigravity-cli', 'brain')
     const knownDirs = new Set()
-    if (!conversation) {
-      try {
-        for (const d of fs.readdirSync(brainRoot, { withFileTypes: true })) {
-          if (d.isDirectory()) knownDirs.add(d.name)
-        }
-      } catch {}
-    }
+    try {
+      for (const d of fs.readdirSync(brainRoot, { withFileTypes: true })) {
+        if (d.isDirectory()) knownDirs.add(d.name)
+      }
+    } catch {}
     let child
+    let logFile = ''
     try {
       ensureTrustedWorkspace(cwd)
       const env = { ...process.env }
@@ -640,7 +669,7 @@ const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, st
       } else {
         Object.assign(env, { PTC_MCP_CWD: cwd, PTC_MCP_SCOPE: `agy-${job.jobId ?? 'job'}`, PTC_RUN_READONLY: job.mode === 'work' ? '0' : '1', PTC_MCP_MAX_BYTES: '9500' })
       }
-      const logFile = path.join(control?.files.dir ?? os.tmpdir(), `agy-cli-${process.pid}-${Date.now()}.log`)
+      logFile = path.join(control?.files.dir ?? os.tmpdir(), `agy-cli-${process.pid}-${Date.now()}.log`)
       turnLogs.push({ file: logFile, temp: !control })
       const screenArgs = control ? ['--screen', path.join(control.files.dir, `agy-screen-${Date.now()}.log`)] : []
       const ptyScript = path.join(here, 'agy-pty.py')
@@ -665,6 +694,8 @@ const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, st
     let killSent = false
     let lastSig = ''
     let lastChangeAt = Date.now()
+    const startedAt = Date.now()
+    let inputSent = !conversation
     const emittedSteps = new Set()
     const emit = ev => {
       control?.append(ev)
@@ -739,6 +770,28 @@ const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, st
       if (settled) return
       if (!cancelled && control?.isCancelled()) { cancelled = true; stopChild(); finishTurn({ ok: false, error: 'cancelled' }); return }
       if (!timedOut && Date.now() > deadline) { timedOut = true; stopChild(); finishTurn({ ok: false, error: 'timeout' }); return }
+      if (conversation) {
+        const forked = detectResumeFork(conversation, { brainRoot, knownDirs, prompt })
+        if (forked) {
+          stopChild()
+          finishTurn({ ok: false, error: resumeForkErrorOf(forked) })
+          return
+        }
+        if (!inputSent) {
+          let ready = false
+          try { ready = isAgyResumeReady(fs.readFileSync(logFile, 'utf8'), conversation) } catch {}
+          if (ready || (!ptyExited && Date.now() - startedAt > 5000)) {
+            inputSent = true
+            lastChangeAt = Date.now()
+            try { child.stdin.write(JSON.stringify({ type: 'input', text: prompt, paste: true }) + '\n') } catch {}
+          } else if (ptyExited) {
+            finishTurn({ ok: false, error: `agy 退出 ${ptyExitCode ?? 1}，未完成会话加载` })
+            return
+          } else {
+            return
+          }
+        }
+      }
       if (!convId) {
         const found = matchConversation(brainRoot, knownDirs, prompt)
         if (found) {

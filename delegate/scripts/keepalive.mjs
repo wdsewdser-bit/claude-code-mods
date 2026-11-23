@@ -52,13 +52,16 @@ import {
 import {
   agyExe,
   argsOf,
+  detectResumeFork,
   ensureAgent,
   ensurePtcServer,
   ensureTrustedWorkspace,
   evaluateInteractiveTurn,
   INTERACTIVE_ERROR_STALL_MS,
   interactiveArgsOf,
+  isAgyResumeReady,
   killTree,
+  resumeForkErrorOf,
 } from './run-agy.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -200,7 +203,14 @@ const runAgyInteractiveKeepalive = (job, convId, cwd, env, startLine, brainDir) 
   new Promise(resolve => {
     const exe = agyExe()
     const ptyScript = path.join(here, 'agy-pty.py')
-    const agyArgs = interactiveArgsOf(job, AGY_KEEPALIVE_PROMPT, convId)
+    const logFile = path.join(os.tmpdir(), `agy-ka-cli-${process.pid}-${Date.now()}.log`)
+    const knownDirs = new Set()
+    try {
+      for (const d of fs.readdirSync(brainDir, { withFileTypes: true })) {
+        if (d.isDirectory()) knownDirs.add(d.name)
+      }
+    } catch {}
+    const agyArgs = interactiveArgsOf(job, AGY_KEEPALIVE_PROMPT, convId, logFile)
     let child
     try {
       child = spawn('python', ['-I', ptyScript, '--cwd', cwd, '--', exe, ...agyArgs], { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
@@ -216,6 +226,8 @@ const runAgyInteractiveKeepalive = (job, convId, cwd, env, startLine, brainDir) 
     let killSent = false
     let lastSig = ''
     let lastChangeAt = Date.now()
+    const startedAt = Date.now()
+    let inputSent = false
     const deadline = Date.now() + AGY_TURN_TIMEOUT_MS
 
     const stopChild = () => {
@@ -244,6 +256,7 @@ const runAgyInteractiveKeepalive = (job, convId, cwd, env, startLine, brainDir) 
           })
         }
         if (agyPid) await waitPidExit(agyPid, 3000)
+        try { fs.unlinkSync(logFile) } catch {}
         resolve(verdict)
       }
       finalize()
@@ -269,6 +282,22 @@ const runAgyInteractiveKeepalive = (job, convId, cwd, env, startLine, brainDir) 
     const tick = () => {
       if (settled) return
       if (Date.now() > deadline) { doneAfterExit({ ok: false, error: 'agy interactive keepalive timeout' }); return }
+      const forked = detectResumeFork(convId, { brainRoot: brainDir, knownDirs, prompt: AGY_KEEPALIVE_PROMPT, readSteps: id => readAgySteps(id, brainDir) })
+      if (forked) { doneAfterExit({ ok: false, error: resumeForkErrorOf(forked) }); return }
+      if (!inputSent) {
+        let ready = false
+        try { ready = isAgyResumeReady(fs.readFileSync(logFile, 'utf8'), convId) } catch {}
+        if (ready || (!ptyExited && Date.now() - startedAt > 5000)) {
+          inputSent = true
+          lastChangeAt = Date.now()
+          try { child.stdin.write(JSON.stringify({ type: 'input', text: AGY_KEEPALIVE_PROMPT, paste: true }) + '\n') } catch {}
+        } else if (ptyExited) {
+          doneAfterExit({ ok: false, error: 'agy interactive keepalive exited before ready' })
+          return
+        } else {
+          return
+        }
+      }
       const turnSteps = readAgySteps(convId, brainDir).slice(startLine)
       const last = turnSteps[turnSteps.length - 1]
       const sig = last ? `${turnSteps.length}:${last.step_index}:${last.status}:${last.type}` : ''

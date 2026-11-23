@@ -211,9 +211,13 @@ def main():
             t = msg.get('type')
             if t == 'input':
                 text = str(msg.get('text', ''))
+                paste = bool(msg.get('paste', False))
                 with write_lock:
                     if text:
-                        write_all(in_w, text.encode('utf-8'))
+                        payload = text.encode('utf-8')
+                        if paste:
+                            payload = b'\x1b[200~' + payload + b'\x1b[201~'
+                        write_all(in_w, payload)
                         time.sleep(0.05)
                     write_all(in_w, b'\r')
             elif t == 'kill':

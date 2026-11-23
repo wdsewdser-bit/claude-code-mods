@@ -1,7 +1,7 @@
 // node --test delegate/tests/run-agy.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { agentFileOf, agentKindOf, argsOf, interactiveArgsOf, isInteractiveMode, ensureTrustedWorkspace, matchConversation, evaluateInteractiveTurn, expectedLabelOf, servedLabelsOf, modelCheckOf, createTranslator, promptOf, recoveredTurn, retrySuffix, nextRetryState } from '../scripts/run-agy.mjs'
+import { agentFileOf, agentKindOf, argsOf, interactiveArgsOf, isInteractiveMode, ensureTrustedWorkspace, matchConversation, detectResumeFork, resumeForkErrorOf, isAgyResumeReady, evaluateInteractiveTurn, expectedLabelOf, servedLabelsOf, modelCheckOf, createTranslator, promptOf, recoveredTurn, retrySuffix, nextRetryState } from '../scripts/run-agy.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -233,16 +233,24 @@ test('交互模式开关与参数：默认 print，DELEGATE_AGY_MODE=interactive
     if (prev === undefined) delete process.env.DELEGATE_AGY_MODE
     else process.env.DELEGATE_AGY_MODE = prev
   }
-  const args = interactiveArgsOf({ mode: 'work', model: 'gemini-4-hydrogen-medium' }, 'hello', 'conv-1', 'C:/x/a.log')
-  assert.deepEqual(args, [
+  const firstArgs = interactiveArgsOf({ mode: 'work', model: 'gemini-4-hydrogen-medium' }, 'hello', null, 'C:/x/a.log')
+  assert.deepEqual(firstArgs, [
+    '--agent', 'cc-delegate-work',
+    '--dangerously-skip-permissions',
+    '--model', 'gemini-4-hydrogen-medium',
+    '--log-file', 'C:/x/a.log',
+    '-i', 'hello',
+  ])
+  assert.ok(!firstArgs.includes('--output-format'))
+  // 续跑时不带 -i，避免与 agy 异步加载会话流产生启动竞态
+  const resumeArgs = interactiveArgsOf({ mode: 'work', model: 'gemini-4-hydrogen-medium' }, 'hello', 'conv-1', 'C:/x/a.log')
+  assert.deepEqual(resumeArgs, [
     '--agent', 'cc-delegate-work',
     '--dangerously-skip-permissions',
     '--model', 'gemini-4-hydrogen-medium',
     '--conversation', 'conv-1',
     '--log-file', 'C:/x/a.log',
-    '-i', 'hello',
   ])
-  assert.ok(!args.includes('--output-format'))
 })
 
 test('ensureTrustedWorkspace 原子写入并保留其他键，不重复添加', () => {
@@ -397,4 +405,48 @@ test('保活回滚后 transcript_full 含重复 step_index 时，按 startLine �
   assert.deepEqual(verdict, { done: true, ok: true, text: 'resume ok', interrupts: 1 })
   const rec = recoveredTurn(withNewTurn.slice(startLine), 0, { status: 'ERROR', error: 'net err' })
   assert.deepEqual(rec, { interrupts: 1 })
+})
+
+test('detectResumeFork 检测 print 与交互模式续跑分叉并生成明确错误', () => {
+  // 1) print 模式：init 返回的 conversation_id 与请求不一致
+  assert.equal(detectResumeFork('conv-orig', { initConvId: 'conv-orig' }), null)
+  assert.equal(detectResumeFork(null, { initConvId: 'conv-new' }), null)
+  const printFork = detectResumeFork('conv-orig', { initConvId: 'conv-fork' })
+  assert.equal(printFork, 'conv-fork')
+  assert.equal(
+    resumeForkErrorOf(printFork),
+    'resume failed: agy started a new conversation conv-fork; the original context was not carried over'
+  )
+
+  // 2) 交互模式：新出现的 brain 目录首条 USER_INPUT 含本轮 prompt
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fork-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'conv-orig'))
+    fs.mkdirSync(path.join(dir, 'other-new'))
+    fs.mkdirSync(path.join(dir, 'fork-new'))
+    const known = new Set(['conv-orig'])
+    const stepsMap = {
+      'other-new': [{ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n无关会话\n</USER_REQUEST>' }],
+      'fork-new': [{ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n继续排查问题\n</USER_REQUEST>' }],
+    }
+    assert.equal(
+      detectResumeFork('conv-orig', { brainRoot: dir, knownDirs: known, prompt: '继续排查问题', readSteps: id => stepsMap[id] ?? [] }),
+      'fork-new'
+    )
+    assert.equal(
+      detectResumeFork('conv-orig', { brainRoot: dir, knownDirs: known, prompt: '另一段提示词', readSteps: id => stepsMap[id] ?? [] }),
+      null
+    )
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('isAgyResumeReady 仅在会话更新流与首次重绘都完成时返回 true', () => {
+  const cid = 'conv-123'
+  assert.equal(isAgyResumeReady('', cid), false)
+  assert.equal(isAgyResumeReady(`Starting conversation update stream for ${cid}\n`, cid), false)
+  assert.equal(isAgyResumeReady('Full redraw completed\n', cid), false)
+  assert.equal(
+    isAgyResumeReady(`Starting conversation update stream for ${cid}\nFull redraw completed (RerenderAll) for conversation ${cid}\n`, cid),
+    true
+  )
 })
