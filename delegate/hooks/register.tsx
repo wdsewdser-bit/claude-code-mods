@@ -81,17 +81,19 @@ const AGY_TOOL = 'mcp__delegate__delegate_agy'
 const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
 type AgyEffort = (typeof AGY_EFFORTS)[number]
 const isAgyEffort = (v: unknown): v is AgyEffort => typeof v === 'string' && (AGY_EFFORTS as readonly string[]).includes(v)
-/** '4h'（默认，Gemini 4 Hydrogen）/ '4a'（Gemini 4 Argon）/ '4c'（Gemini 4 Carbon，需 Ultra）/ agy models 里的完整模型名 → 实际模型名。 */
+/** '4h'（默认，Gemini 4 Hydrogen）/ '4a'（Gemini 4 Argon）/ '4n'（Gemini 4 Neon，想象力最高，做规划和创造性设计）/ '4c'（Gemini 4 Carbon，需 Ultra）/ agy models 里的完整模型名 → 实际模型名。 */
 const agyModelOf = (wanted: unknown, effort: unknown): string | { error: string } => {
   const w = typeof wanted === 'string' && wanted.trim() !== '' ? wanted.trim().toLowerCase() : '4h'
   const ef: AgyEffort = isAgyEffort(effort) ? effort : effort === 'max' ? 'xhigh' : 'medium'
   if (w === '4h' || w === 'hydrogen') return `gemini-4-hydrogen-${ef}`
+  // Neon：agy models 列出了 xhigh，但服务端拒绝 THINKING_LEVEL_XHIGH（2026-11-18 实测 400），封顶 high
+  if (w === '4n' || w === 'neon') return `gemini-4-neon-${ef === 'xhigh' ? 'high' : ef}`
   // Argon 只有 low / medium / high
   if (w === '4a' || w === 'argon') return `gemini-4-argon-${ef === 'xhigh' ? 'high' : ef}`
   // Carbon 要 Ultra 订阅（Pro 订阅的 agy models 里没有它），没有时 agy 会报错，原样返回给调用方
   if (w === '4c' || w === 'carbon') return `gemini-4-carbon-${ef === 'xhigh' ? 'high' : ef}`
   if (/^[a-z0-9][a-z0-9.-]+$/.test(w) && w.includes('-')) return w
-  return { error: `delegate_agy 不认识模型「${String(wanted)}」：用 '4h'（默认）、'4a'、'4c'（需 Ultra），或 agy models 列出的完整名称` }
+  return { error: `delegate_agy 不认识模型「${String(wanted)}」：用 '4h'（默认）、'4a'、'4n'、'4c'（需 Ultra），或 agy models 列出的完整名称` }
 }
 const agyLabel = (model: string, flags: { background: boolean; work: boolean }): string =>
   `AGY ${model}${flags.work ? ' · 可改文件' : ' · 只读'}${flags.background ? ' · 后台' : ''}`
@@ -248,21 +250,21 @@ const describeAgy = async ($: EngineInterface): Promise<void> => {
     await $.tool.register({
       name: 'delegate_agy',
       description:
-        '【agy 档】把执行活交给 Antigravity 订阅里的 Gemini（官方 agy CLI，无界面运行，不占 Claude 额度，也不占 DS 日额度）。日常执行默认用它（模型 4h = Gemini 4 Hydrogen）；更难的活传 model:"4a"（Gemini 4 Argon）。子代理是去掉 agy 默认提示词和内置工具的精简 agent，唯一工具是 ptc-run 的 run_code（和 DS 通道同一沙箱），在 cwd 下工作，做完返回最终报告和 agent ID（agy 会话 id，可 resume）。read 模式是只读沙箱（写文件、跑命令被硬拦）。返回末尾附 AGY 额度。',
+        '【agy 档】把执行活交给 Antigravity 订阅里的 Gemini（官方 agy CLI，无界面运行，不占 Claude 额度，也不占 DS 日额度）。日常执行默认用它（模型 4h = Gemini 4 Hydrogen）；更难的活传 model:"4a"（Gemini 4 Argon）；做计划、方案构思、创造性设计传 model:"4n"（Gemini 4 Neon，agy 里最强、想象力最高的一档，不当日常执行默认）。子代理是去掉 agy 默认提示词和内置工具的精简 agent，唯一工具是 ptc-run 的 run_code（和 DS 通道同一沙箱），在 cwd 下工作，做完返回最终报告和 agent ID（agy 会话 id，可 resume）。read 模式是只读沙箱（写文件、跑命令被硬拦）。返回末尾附 AGY 额度。',
       inputSchema: {
         type: 'object',
         properties: {
           task: { type: 'string', description: '自包含的任务说明' },
           model: {
             type: 'string',
-            description: "默认 '4h'（Gemini 4 Hydrogen），日常都用它；'4a'（Gemini 4 Argon）高一档，只在 4h 不稳或真正难的活用；'4c'（Gemini 4 Carbon）要 Ultra 订阅，当前 Pro 订阅不可用；也可传 agy models 列出的完整模型名",
+            description: "默认 '4h'（Gemini 4 Hydrogen），日常都用它；'4a'（Gemini 4 Argon）高一档，只在 4h 不稳或真正难的活用；'4n'（Gemini 4 Neon）agy 最强、想象力最高，用于计划和创造性的活；'4c'（Gemini 4 Carbon）要 Ultra 订阅，当前 Pro 订阅不可用；也可传 agy models 列出的完整模型名",
           },
           mode: { type: 'string', enum: ['read', 'work'], description: 'read 只读（默认）；work 可改文件和跑命令' },
           cwd: { type: 'string', description: '工作目录；不填用当前会话的' },
           effort: {
             type: 'string',
             enum: ['low', 'medium', 'high', 'xhigh'],
-            description: '思考强度，映射到模型档位（如 gemini-4-hydrogen-high），不填 medium；Argon 最高 high',
+            description: '思考强度，映射到模型档位（如 gemini-4-hydrogen-high），不填 medium；Argon 和 Neon 最高 high',
           },
           background: {
             type: 'boolean',
@@ -546,7 +548,9 @@ const startLogin = async ($: EngineInterface): Promise<void> => {
   loginUrl = r.url || ''; loginState = r.state || ''
   if (!/^https:\/\//.test(loginUrl) || !loginState) throw new Error('登录接口未返回 URL / state')
   loginNext = 0; loginUntil = Date.now() + 300_000
-  try { await $.process.run(['cmd', '/c', 'start', '', loginUrl]) } catch { /* link remains visible */ }
+  // 不经过 cmd：cmd 会把 URL 里的 & 当命令分隔符，只打开到第一个参数为止。
+  // Bypass cmd: it splits the URL at '&' and drops every OAuth param after client_id.
+  try { await $.process.run(['rundll32', 'url.dll,FileProtocolHandler', loginUrl]) } catch { /* link remains visible */ }
 }
 // Called by the existing session-scoped clock, never a short-lived button handler's clock.
 const pollLogin = async ($: EngineInterface): Promise<void> => {
@@ -1370,7 +1374,7 @@ const callTool = async (
       ? input.model === undefined && oldAgyModel !== undefined
         ? input.effort === undefined
           ? oldAgyModel
-          : agyModelOf(/^gemini-4-(hydrogen|argon|carbon)-/.exec(oldAgyModel)?.[1] ?? oldAgyModel, input.effort)
+          : agyModelOf(/^gemini-4-(hydrogen|argon|neon|carbon)-/.exec(oldAgyModel)?.[1] ?? oldAgyModel, input.effort)
         : agyModelOf(input.model, input.effort)
       : undefined
   if (agyModel !== undefined && typeof agyModel !== 'string') {
@@ -1631,7 +1635,12 @@ const runBackground = async (
 ): Promise<void> => {
   try {
     ownJobs.add(record.jobId)
-    const done = await settle($, record, await runJob($, job)).finally(() => ownJobs.delete(record.jobId))
+    // ownJobs 要留到结果文件写完、notified: false 存盘之后才删：settle 已把状态记成 done，
+    // 早删的话每分钟巡检会抢在结果文件写出前按旧格式发一次，这里再置 false 又发一次（重复通知）。
+    const done = await settle($, record, await runJob($, job)).catch(error => {
+      ownJobs.delete(record.jobId)
+      throw error
+    })
     // 完整结果写进 results/<id>.md，计时器补发通知时照它发。
     try {
       const home = await homeOf($)
@@ -1641,9 +1650,9 @@ const runBackground = async (
       }
     } catch {}
     // 交给计时器投递：它用会话级的 $，送不进去会每分钟再试。先置位，存盘失败也会补。
-    notifyGeneration += 1
     record.notified = false
-    await saveJob($, record)
+    await saveJob($, record).finally(() => ownJobs.delete(record.jobId))
+    notifyGeneration += 1
   } catch (error) {
     $.ui.log(`delegate: background job ${record.jobId} failed: ${messageOf(error)}`, { to: 'debug' })
   }
@@ -1861,7 +1870,10 @@ const sendAction = async (
 }
 
 // 重启后补一件事：把“已完成但没通知”的后台作业补发一条，把“还在 running 但进程已经没了”的标成 orphaned。
-const notifyDone = async ($: EngineInterface, rec: JobRecord): Promise<boolean> => {
+const notifyDone = async ($: EngineInterface, rec: JobRecord): Promise<boolean> => await deliver($, await doneText($, rec))
+
+/** 后台作业结束通知的正文：计时器补发和回合中途投递共用。 */
+const doneText = async ($: EngineInterface, rec: JobRecord): Promise<string> => {
   const root = await rootOf($)
   const dir = root === undefined ? undefined : jobDir(root, rec.jobId)
   const result = dir === undefined ? undefined : await readResult($, dir)
@@ -1888,7 +1900,7 @@ const notifyDone = async ($: EngineInterface, rec: JobRecord): Promise<boolean> 
     rec.mode === 'work' && (rec.status === 'failed' || rec.status === 'orphaned') && !(saved ?? '').includes('git status') ? await changesIn($, rec.cwd, rec.at) : ''
   const lead = saved !== undefined && saved !== '' ? '' : askTimeout ? ASK_END_NOTE : ''
 
-  return await deliver($, `${saved !== undefined && saved !== '' ? `【delegate 后台任务 ${rec.jobId} ${endWord(rec.status, askTimeout)}】` : head}\n${lead}${body}${changes}${where}${next}`)
+  return `${saved !== undefined && saved !== '' ? `【delegate 后台任务 ${rec.jobId} ${endWord(rec.status, askTimeout)}】` : head}\n${lead}${body}${changes}${where}${next}`
 }
 
 // 只让同一会话的补发单飞，A 等待 submit 时不能挡住 B。
@@ -1981,8 +1993,9 @@ const collectRecoveryOnce = async ($: EngineInterface): Promise<JobRecord[]> => 
   const root = await rootOf($)
   const pending: JobRecord[] = []
   for (const rec of records) {
+    // 本进程还在收尾的作业（含刚记成 done、结果文件还没写完的）由 runBackground 交接，巡检不碰。
+    if (ownJobs.has(rec.jobId)) continue
     if (rec.status === 'running') {
-      if (ownJobs.has(rec.jobId)) continue
       const status = root === undefined ? undefined : await readStatus($, jobDir(root, rec.jobId))
       // 还没有 pid 的新作业：runner 可能只是还没写出 status.json。
       if (status?.pid === undefined && Date.now() - rec.at < START_GRACE_MS) continue
@@ -2192,11 +2205,15 @@ const AGY_QUOTA_TTL = 120_000
 let agyQuota: GptQuota | undefined
 let agyQuotaAt = 0
 let agyQuotaPending = false
+// 登录失效时 agy 每次启动都会弹出登录窗口：认过一次失效后停掉自动刷新，
+// 只在用户点刷新或真正派 agy 作业（force）时再试，登录恢复后自然接上。
+const agyAuthFailed = (q: GptQuota | undefined): boolean =>
+  q !== undefined && !q.ok && /401|UNAUTHENTICATED|unauthori[sz]ed|credential|login|登录|ETIMEDOUT|超时/i.test(q.error)
 const refreshAgyQuota = async ($: EngineInterface, force = false): Promise<void> => {
-  if (agyQuotaPending || (!force && Date.now() - agyQuotaAt < AGY_QUOTA_TTL)) return
+  if (agyQuotaPending || (!force && (agyAuthFailed(agyQuota) || Date.now() - agyQuotaAt < AGY_QUOTA_TTL))) return
   agyQuotaPending = true
   try {
-    const ran = await $.process.run(['node', `${$.plugin.root}/scripts/agy-quota.mjs`], { timeoutMs: 70_000 })
+    const ran = await $.process.run(['node', `${$.plugin.root}/scripts/agy-quota.mjs`, `--max-age=${force ? 15_000 : AGY_QUOTA_TTL}`], { timeoutMs: 90_000 })
     const line = ran.stdout.trim().split('\n').at(-1) ?? ''
     try {
       agyQuota = normalizeQuota(JSON.parse(line))
@@ -2562,6 +2579,40 @@ export const register: Register = on => {
 
     return next(e)
   })
+
+  // 回合中途投递：主会话每批工具调用结束时，把本会话刚结束的后台作业结果附在这批工具结果后面，
+  // 不必等回合结束后计时器的 prompt.submit。先占位（notified: true）再附上，计时器不会重发；
+  // 只在有新作业结束（notifyGeneration 变了）时才扫一次作业表。
+  let injectedGeneration = -1
+  on('classic.PostToolBatch', async ($, e, next) => {
+    const result = await next(e)
+    if ((e as { agent_id?: unknown }).agent_id !== undefined || injectedGeneration === notifyGeneration) return result
+    try {
+      injectedGeneration = notifyGeneration
+      const me = await sessionOf($, SESSION_ID_WAIT_MS, false)
+      if (me === undefined) return result
+      const ready = (await listJobs($))
+        .filter(r => r.owner === me && r.background && r.notified === false && r.status !== 'running' && !ownJobs.has(r.jobId) && freshNotice(r))
+        .slice(0, 3)
+      const notes: string[] = []
+      for (const rec of ready) {
+        const latest = await loadJob($, rec.jobId)
+        if (latest === undefined || latest.notified !== false) continue
+        latest.notified = true
+        if (!(await claimJob($, latest))) continue
+        notes.push(await doneText($, latest))
+      }
+      if (notes.length === 0) return result
+      const held = (result ?? {}) as { additionalContext?: readonly string[] }
+      const contexts = Array.isArray(held.additionalContext) ? held.additionalContext : []
+
+      return { ...held, additionalContext: [...contexts, ...notes] }
+    } catch (error) {
+      $.ui.log(`delegate: 回合中途投递失败：${messageOf(error)}`, { to: 'debug' })
+
+      return result
+    }
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: COMMAND }, async ($, e) => {
     const args = e.args.trim()
@@ -3214,10 +3265,22 @@ export const register: Register = on => {
     if (agyFive !== undefined) {
       parts.push(
         <Text key="a" dimColor>
-          {' · 4h 5h '}
+          {' · AGY 5h '}
         </Text>,
         <Text key="ap" color={usedColor(agyFive.used)}>
           {`${Math.round(agyFive.used)}%`}
+        </Text>,
+      )
+    }
+    // Argon 单独计额度，只有周窗口。
+    const argonWeek = agyQuota?.ok === true ? agyQuota.windows.find(w => w.label === 'Argon 本周') : undefined
+    if (argonWeek !== undefined) {
+      parts.push(
+        <Text key="ar" dimColor>
+          {' · Argon 周 '}
+        </Text>,
+        <Text key="arp" color={usedColor(argonWeek.used)}>
+          {`${Math.round(argonWeek.used)}%`}
         </Text>,
       )
     }

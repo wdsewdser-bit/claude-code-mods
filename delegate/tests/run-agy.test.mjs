@@ -222,6 +222,9 @@ test('the run_code examples in the agent prompts run in the ptc sandbox', { time
 
 test('交互模式开关与参数：默认 print，DELEGATE_AGY_MODE=interactive 或 job.agyMode=interactive 才切交互', () => {
   const prev = process.env.DELEGATE_AGY_MODE
+  // 不读本机 ~/.claude/delegate/agy.json：指向一个空目录，测的是“没有配置文件时默认 print”。
+  const prevDir = process.env.DELEGATE_AGY_CONFIG_DIR
+  process.env.DELEGATE_AGY_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mode-'))
   try {
     delete process.env.DELEGATE_AGY_MODE
     assert.equal(isInteractiveMode({}), false)
@@ -232,6 +235,8 @@ test('交互模式开关与参数：默认 print，DELEGATE_AGY_MODE=interactive
   } finally {
     if (prev === undefined) delete process.env.DELEGATE_AGY_MODE
     else process.env.DELEGATE_AGY_MODE = prev
+    if (prevDir === undefined) delete process.env.DELEGATE_AGY_CONFIG_DIR
+    else process.env.DELEGATE_AGY_CONFIG_DIR = prevDir
   }
   const firstArgs = interactiveArgsOf({ mode: 'work', model: 'gemini-4-hydrogen-medium' }, 'hello', null, 'C:/x/a.log')
   assert.deepEqual(firstArgs, [
