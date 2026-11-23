@@ -20,3 +20,8 @@ test('AGY 保活记录带 contextTokens', () => {
   assert.equal(agySessionRecordOf({ conversationId: 'c', contextTokens: 12345 }).contextTokens, 12345)
   assert.equal(agySessionRecordOf({ conversationId: 'c' }).contextTokens, 0)
 })
+
+test('AGY 保活：agyEnabled:false 只关 AGY，Claude 侧总开关不受影响', () => {
+  assert.deepEqual(decideAgy(rec({}), { agyEnabled: false }, now), { action: 'skip', reason: 'disabled' })
+  assert.equal(decideAgy(rec({}), { agyEnabled: true }, now).action, 'replay')
+})

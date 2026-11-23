@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 // 中转站的提示缓存几分钟到几十分钟就失效：默认每 8 分钟续一次，3 小时后收手。
-export const DEFAULT_SETTINGS = { enabled: true, intervalMinutes: 15, minTokens: 60000, maxHours: 3, agyMinTokens: 20000, agyMaxHours: 1 }
+export const DEFAULT_SETTINGS = { enabled: true, agyEnabled: true, intervalMinutes: 15, minTokens: 60000, maxHours: 3, agyMinTokens: 20000, agyMaxHours: 1 }
 // 连续这么多次重放的缓存命中率都不到一半，就认为这条会话回不来了，删掉文件停止保活。
 export const MAX_LOW_HITS = 2
 export const MIN_HIT_RATE = 0.5
@@ -46,6 +46,8 @@ export const normalizeSettings = raw => {
 
   return {
     enabled: o.enabled !== false,
+    // AGY 保活单独开关（交互模式续接偶发新开会话、丢上下文，查清前可单独关掉）/ AGY-only switch.
+    agyEnabled: o.agyEnabled !== false,
     intervalMinutes: numOr(o.intervalMinutes, DEFAULT_SETTINGS.intervalMinutes, 1),
     minTokens: numOr(o.minTokens, DEFAULT_SETTINGS.minTokens, 0),
     maxHours: numOr(o.maxHours, DEFAULT_SETTINGS.maxHours, 0.01),
@@ -415,7 +417,7 @@ export const writeAgySession = (root, record) => {
 
 export const decideAgy = (session, settings, now = Date.now(), options = {}) => {
   const s = normalizeSettings(settings)
-  if (!s.enabled) return { action: 'skip', reason: 'disabled' }
+  if (!s.enabled || !s.agyEnabled) return { action: 'skip', reason: 'disabled' }
   const started = Number(session?.startedAt)
   const last = Number(session?.lastActivityAt)
   if (!Number.isFinite(started) || started <= 0 || !Number.isFinite(last) || last <= 0) {
