@@ -24,10 +24,18 @@ const argAfter = flag => {
   const i = process.argv.indexOf(flag)
   return i === -1 ? undefined : process.argv[i + 1]
 }
-const REPLY_FILE = argAfter('--reply')
+// 只有本文件是入口脚本时才认 --input/--reply：别的 runner 经 import 链加载本模块时（keepalive.mjs 会 import run-agy.mjs），
+// 若也去读并删掉 --input，真正的 runner 就拿不到作业，报 "the job on stdin is not JSON"。
+// Only the entry script consumes --input/--reply; an imported copy must not eat the other runner's job file.
+const IS_ENTRY = (() => {
+  if (!process.argv[1]) return false
+  const real = p => { try { return fs.realpathSync(p) } catch { return path.resolve(p) } }
+  return real(process.argv[1]) === real(fileURLToPath(import.meta.url))
+})()
+const REPLY_FILE = IS_ENTRY ? argAfter('--reply') : undefined
 let INPUT_JOB
 {
-  const inputFile = argAfter('--input')
+  const inputFile = IS_ENTRY ? argAfter('--input') : undefined
   if (inputFile !== undefined) {
     try {
       const raw = JSON.parse(fs.readFileSync(inputFile, 'utf8'))
