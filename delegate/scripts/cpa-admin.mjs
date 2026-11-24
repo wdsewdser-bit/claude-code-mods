@@ -88,7 +88,7 @@ export async function execute(command, input={}, arg='') {
    if(!Number.isFinite(total)) throw new Error('用量接口没有 total_usage')
    return {ok:true,usedCents:Math.round(total*100)/100}
  }
- if(command==='gpt-login-start') return {ok:true,...(await request('/oauth/auth-url?provider=codex')).data}
+ if(command==='gpt-login-start') return {ok:true,...(await request('/oauth/auth-url?provider=codex&is_webui=true')).data}
  if(command==='gpt-login-status') return {ok:true,...(await request('/oauth/status?state='+encodeURIComponent(input.state||arg))).data}
  if(command==='gpt-login-cancel') return {ok:true,...(await request('/oauth/session?state='+encodeURIComponent(input.state||arg),'DELETE')).data}
  if(command==='gpt-accounts'||command==='gpt-use') {
