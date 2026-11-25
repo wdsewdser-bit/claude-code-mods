@@ -99,6 +99,8 @@ const readStdin = () =>
 // 只读：PTC_RUN_READONLY=1 让 run_code 走 ptc-run 的只读 broker（写文件、跑命令直接 POLICY_DENIED），是硬隔离。
 // agent 不写 tools 白名单：写了 call_mcp_tool 会报 not found；不写时只剩 call_mcp_tool / list_resources /
 // read_resource / manage_task。frontmatter 里也不能写 mcpServers（agent 会加载失败）。
+// agy 1.5.x 起自定义 agent 默认不继承全局 MCP：不写 inheritMcp: true 会只剩 list_resources / read_resource /
+// manage_task，并报 server ptc is not allowed in this context。
 const AGENTS_DIR = process.env.DELEGATE_AGY_AGENTS_DIR || path.join(home, '.gemini', 'config', 'agents')
 const PTC_SERVER = path.resolve(here, '..', '..', 'ptc-run', 'mcp', 'server.mjs')
 
@@ -191,7 +193,7 @@ export const agentFileOf = kind => {
     `name: ${a.name}`,
     `description: claude-code delegate 的${kind === 'read' ? '只读' : '执行'}代理（由 delegate 插件自动生成，改动会被覆盖）`,
     'mainAgent: true',
-    ...(kind === 'native' ? ['tools: [read_file, write_file, edit_file, run_command]'] : ['excludeDefaultComponents: true']),
+    ...(kind === 'native' ? ['tools: [read_file, write_file, edit_file, run_command]'] : ['excludeDefaultComponents: true', 'inheritMcp: true']),
     '---',
     ...a.body.map(l => (l === '@@SDK@@' ? sdkText() : l)),
     '',

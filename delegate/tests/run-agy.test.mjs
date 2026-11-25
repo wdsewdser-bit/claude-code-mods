@@ -18,6 +18,7 @@ test('each mode runs its own agent with permissions auto-approved; resume passes
 test('agent files drop agy defaults and route work through ptc run_code', () => {
   const read = agentFileOf('read')
   assert.match(read, /excludeDefaultComponents: true/)
+  assert.match(read, /inheritMcp: true/)
   assert.match(read, /TASK_TERMINAL/)
   assert.match(read, /call_mcp_tool/)
   assert.match(read, /POLICY_DENIED/)
