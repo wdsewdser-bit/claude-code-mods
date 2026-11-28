@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
+import { normalizeReadPaths } from '../hooks/lib/jobs.ts'
 import { readRootsEnv, readRootsOf, readRootsPromptArg } from '../scripts/read-roots.mjs'
 
 // delegate -> ptc-run: job.readPaths becomes PTC_RUN_READ_ROOTS in the child's environment, plus a prompt line.
@@ -27,5 +28,13 @@ describe('read paths for the read-only sandbox', () => {
     expect(arg[0]).toBe('--append-system-prompt')
     expect(arg[1]).toContain('Extra readable directories')
     expect(arg[1]).toContain('C:/ext/one, D:/ext/two')
+  })
+
+  // A bare 'C:' is not absolute (it means the current directory on C), so ptc-run would silently drop it.
+  test('a drive root keeps its separator and dedupes across slash styles', () => {
+    expect(normalizeReadPaths(['C:/'])).toEqual(['C:/'])
+    expect(normalizeReadPaths(['D:\\'])).toEqual(['D:/'])
+    expect(normalizeReadPaths(['C:/', 'c:\\', 'C:'])).toEqual(['C:/'])
+    expect(normalizeReadPaths(['C:/a/', 'D:\\b\\'])).toEqual(['C:/a', 'D:\\b'])
   })
 })

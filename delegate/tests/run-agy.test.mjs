@@ -1,7 +1,7 @@
 // node --test delegate/tests/run-agy.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { agentFileOf, agentKindOf, argsOf, createTranslator, promptOf, recoveredTurn, retrySuffix, nextRetryState } from '../scripts/run-agy.mjs'
+import { agentFileOf, agentKindOf, argsOf, createTranslator, fitPrompt, promptOf, ptcEnvOf, recoveredTurn, retrySuffix, nextRetryState } from '../scripts/run-agy.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -202,4 +202,54 @@ test('the run_code examples in the agent prompts run in the ptc sandbox', { time
       }
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+// 长提示落盘：只读沙箱只读 cwd 和 PTC_RUN_READ_ROOTS，落盘目录必须并进去，否则 agent 读不到自己的任务。
+test('long prompts go to their own dir, which read mode adds to the inherited read roots', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fit-'))
+  try {
+    const short = fitPrompt('short', () => { throw new Error('不该落盘') })
+    assert.deepEqual(short, { prompt: 'short' })
+    const taskDir = path.join(dir, 'task')
+    const long = fitPrompt('x'.repeat(30_000), () => taskDir, '追加的消息')
+    assert.equal(long.readDir, taskDir)
+    assert.ok(long.prompt.length < 1000 && long.prompt.startsWith('追加的消息较长'))
+    const file = long.prompt.slice(long.prompt.lastIndexOf('：') + 1)
+    assert.equal(fs.readFileSync(file, 'utf8').length, 30_000)
+    const base = { PATH: 'p', PTC_RUN_READ_ROOTS: 'C:/given' }
+    const read = ptcEnvOf({ mode: 'read', jobId: 'j' }, 'C:/cwd', base, [taskDir])
+    assert.equal(read.PTC_RUN_READONLY, '1')
+    assert.deepEqual(read.PTC_RUN_READ_ROOTS.split(path.delimiter), ['C:/given', taskDir])
+    assert.equal(ptcEnvOf({ mode: 'read' }, 'C:/cwd', base, []).PTC_RUN_READ_ROOTS, 'C:/given')
+    assert.equal(ptcEnvOf({ mode: 'work' }, 'C:/cwd', base, [taskDir]).PTC_RUN_READ_ROOTS, 'C:/given')
+    const native = ptcEnvOf({ mode: 'read', ptc: false }, 'C:/cwd', { ...base, PTC_MCP_CWD: 'x', PTC_RUN_READONLY: '1' }, [taskDir])
+    assert.equal(native.PTC_MCP_CWD, undefined)
+    assert.equal(native.PTC_RUN_READONLY, undefined)
+    assert.equal(base.PTC_RUN_READ_ROOTS, 'C:/given')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('the read-only sandbox can read the long-prompt file through the env ptcEnvOf builds', { timeout: 60000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fit-ro-'))
+  const cwd = path.join(root, 'cwd')
+  fs.mkdirSync(cwd)
+  try {
+    const { prompt, readDir } = fitPrompt('需要读到的任务 ' + 'y'.repeat(30_000), () => path.join(root, 'jobs', 'j1', 'task'))
+    const file = prompt.slice(prompt.lastIndexOf('：') + 1)
+    const server = path.resolve(import.meta.dirname, '..', '..', 'ptc-run', 'mcp', 'server.mjs')
+    const env = ptcEnvOf({ mode: 'read', jobId: 'fit-test' }, cwd, (({ PTC_RUN_READ_ROOTS, ...rest }) => rest)(process.env), [readDir])
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [server], { cwd, env, windowsHide: true })
+      let out = ''
+      child.stdout.on('data', d => { out += d })
+      child.on('error', reject)
+      child.on('close', () => resolve(out.split('\n').filter(Boolean).map(l => JSON.parse(l)).find(m => m.id === 1)?.result))
+      const code = `console.log(tools.read({ path: ${JSON.stringify(file)} }).slice(0, 40))`
+      child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'run_code', arguments: { description: '读任务', code } } }) + '\n')
+    })
+    const text = result?.content?.map(c => c.text).join('') ?? ''
+    assert.ok(result && !result.isError, text)
+    assert.match(text, /需要读到的任务/)
+    assert.doesNotMatch(text, /POLICY_DENIED/)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

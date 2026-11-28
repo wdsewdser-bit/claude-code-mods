@@ -7,7 +7,7 @@
 - `delegate_flash` / `delegate_pro`：DS 快档 / 强档。`mode` 为 `read`（只读）或 `work`（可改文件），支持 `background`、`resume`（续用同一子代理，沿用上次的 mode/ptc/模型/档位）、`effort`。
 - `delegate_agy`：AGY 执行（Antigravity 订阅，官方 `agy` CLI 无界面运行，不经 CPA）。`model` 默认 `4h`（gemini-4-hydrogen-<effort>），`4a` 为 Gemini 4 Argon，也可传 `agy models` 列出的完整名；子代理用自建 agent（`~/.gemini/config/agents/cc-delegate-work|read`，去掉 agy 默认提示词和内置工具），唯一的工具是 ptc-run 的 `run_code`（`ptc-run/mcp/server.mjs` 以 MCP 提供，首次运行自动 `agy mcp add ptc`，只在 delegate 启动的会话里暴露工具）；read 走 ptc 只读沙箱；支持 background / resume（agy 会话 id）/ send / cancel。用量不计入 DS 日账本。
 - `delegate_gpt`：GPT 执行，默认 `gpt-6.2-sol`，可选 `gpt-6.2-astra`；档位最低 medium。
-- `delegate_send` / `delegate_status` / `delegate_list` / `delegate_cancel`：后台任务插话、查看、列表、取消。任务状态落盘在 `~/.claude/delegate/jobs/`，重启后仍能找回并续用。
+- `delegate_send` / `delegate_status` / `delegate_list` / `delegate_cancel`：后台任务插话、查看、列表、取消。任务状态落盘在 `~/.claude/delegate/jobs/`，重启后仍能找回并续用。作业收尾（stdin 已关）后才到的插话不会送进子代理，结果里以 `undelivered` 列出，需要时 resume 重发。
 - `/delegate`：管理供应商、协议（chat / responses / anthropic）、key 和模型列表。
 
 界面上有实时面板（事件流、轮数、上下文）和按钮栏（运行数、GPT 5 小时额度、DS 今日用量）。
@@ -26,7 +26,7 @@
 
 - AGY：`%LOCALAPPDATA%\agy\bin\agy.exe`（官方安装：`irm https://antigravity.google/cli/install.ps1 | iex`），用它自己缓存的登录；可用 `DELEGATE_AGY` 覆盖路径。runner 是 `scripts/run-agy.mjs`。
 - DS：本地 `a2o`（ant2oai）代理，`scripts/run_proxy.py` 在它外面加了 system 消息展开和 `--effort`。
-- GPT：本地 CLIProxyAPI，默认 `http://127.0.0.1:8317`；启动脚本默认在 `~/tools/cliproxyapi/ensure_cpa.py`，可用 `DELEGATE_CPA_ENSURE`、`DELEGATE_CPA_BASE` 覆盖。
+- GPT：本地 CLIProxyAPI，默认 `http://127.0.0.1:8317`；启动脚本默认在 `~/tools/cliproxyapi/ensure_cpa.py`，可用 `DELEGATE_CPA_ENSURE`、`DELEGATE_CPA_BASE` 覆盖；管理 key 默认 `~/.claude/delegate/cpa-mgmt.key`，可用 `DELEGATE_CPA_MGMT_KEY_FILE` 覆盖（供应商管理和 GPT 额度查询都认这两个变量）。
 - 子代理用 ptc-run 的提示词（`scripts/ptc-*-system.md`）。
 
 ## 安全

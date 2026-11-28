@@ -169,8 +169,8 @@ export const normalizeReadPaths = (raw: unknown): string[] => {
     if (typeof item !== 'string') continue
     const trimmed = item.trim()
     if (trimmed === '') continue
-    // 盘符根（C:/、D:\）保留分隔符，其余去掉末尾的
-    const cleaned = /^[A-Za-z]:[\\/]?$/.test(trimmed) ? trimmed.slice(0, 2) : trimmed.replace(/[\\/]+$/, '')
+    // 盘符根（C:/、D:\、C:）统一成 C:/，其余去掉末尾的：光一个 'C:' 不是绝对路径，ptc-run 会把它丢掉
+    const cleaned = /^[A-Za-z]:[\\/]?$/.test(trimmed) ? `${trimmed.slice(0, 2)}/` : trimmed.replace(/[\\/]+$/, '')
     if (cleaned === '') continue
     const key = cleaned.toLowerCase()
     if (seen.has(key)) continue

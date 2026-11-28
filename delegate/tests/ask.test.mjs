@@ -43,7 +43,7 @@ process.stdin.on('data', d => {
     else if (users === 3) emit('FINAL: 按回复做完了')
   }
 })
-process.stdin.on('end', () => process.exit(0))
+process.stdin.on('end', () => setTimeout(() => process.exit(0), Number(process.env.FAKE_EXIT_DELAY_MS) || 0))
 `
 
 // 假 ensure_cpa.py：只打印 runner 要的那两个变量。
@@ -253,4 +253,61 @@ test('没有 askWaitMs（前台作业）：命令行里没有请示那段，也�
   const st = statusOf(s.jobs, jobId)
   assert.equal(st.ask, null)
   assert.equal(st.askWaitMs, 0)
+})
+
+// stdin 关了以后才到的插话：runner 不能把它删掉当没事，结果里要报未送达；status.json 先亮出 inputClosed。
+test('收尾时才到的插话：不送进子进程，结果里报 undelivered，inbox 清空', { timeout: 60_000 }, async () => {
+  const s = setup('fake-child-late.mjs')
+  const jobId = 't-late-send'
+  const job = { model: 'm', task: 'TASK ONE', jobId, stream: true, cwd: s.dir }
+  const run = start(
+    {
+      DELEGATE_JOBS_DIR: s.jobs,
+      DELEGATE_CHILD_CMD: process.execPath,
+      DELEGATE_CHILD_ARGS: JSON.stringify([s.child]),
+      DELEGATE_CPA_ENSURE: s.ensure,
+      DELEGATE_SEND_GRACE_MS: '300',
+      FAKE_EXIT_DELAY_MS: '1500',
+      FAKE_LOG: s.log,
+    },
+    job,
+    s.jobs,
+  )
+  await waitFor(() => (statusOf(s.jobs, jobId)?.inputClosed === true ? true : undefined), 'inputClosed 写进 status.json')
+  await run.send(jobId, '晚到的纠偏')
+  const { code, stdout } = await run.closed
+  assert.equal(code, 0)
+  const reply = replyOf(stdout)
+  assert.equal(reply.ok, true)
+  assert.deepEqual(reply.undelivered, ['晚到的纠偏'])
+  assert.match(reply.text, /^plain done\n⚠ 有 1 条插话.*晚到的纠偏/)
+  assert.deepEqual(resultOf(s.jobs, jobId).undelivered, ['晚到的纠偏'])
+  assert.deepEqual(fs.readdirSync(path.join(s.jobs, jobId, 'inbox')), [])
+  const users = logOf(s.log).filter((e) => e.name === 'user').map((e) => e.text)
+  assert.deepEqual(users, ['TASK ONE'])
+})
+
+// 子进程起不来（DELEGATE_CLAUDE 指向被更新删掉的 exe 之类）：runner 不能崩，要写出带原因的结果。
+test('子进程起不来：结果里带 ENOENT，result.json 照常写出', { timeout: 60_000 }, async () => {
+  const s = setup('fake-child-unused.mjs')
+  const jobId = 't-spawn-enoent'
+  const job = { model: 'm', task: 'TASK ONE', jobId, stream: true, cwd: s.dir }
+  const run = start(
+    {
+      DELEGATE_JOBS_DIR: s.jobs,
+      DELEGATE_CHILD_CMD: path.join(s.dir, 'no-such-claude.exe'),
+      DELEGATE_CHILD_ARGS: '[]',
+      DELEGATE_CPA_ENSURE: s.ensure,
+      FAKE_LOG: s.log,
+    },
+    job,
+    s.jobs,
+  )
+  const { stdout, stderr } = await run.closed
+  assert.doesNotMatch(stderr, /Unhandled 'error' event/)
+  const reply = replyOf(stdout)
+  assert.equal(reply.ok, false)
+  assert.match(reply.error, /^claude exited .*ENOENT/)
+  assert.equal(resultOf(s.jobs, jobId).ok, false)
+  assert.equal(statusOf(s.jobs, jobId).phase, 'failed')
 })
