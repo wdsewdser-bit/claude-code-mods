@@ -61,7 +61,7 @@ Mods API 的 usage 只有四个 token 计数，没有 5m/1h 拆分。所以实�
 node "$HOME/.claude/skills/cache-keeper/scripts/run-experiments.ts" --dry-run
 ```
 
-去掉 `--dry-run` 即开跑。默认组是 A、B 各一次加 C1 每个 TTL 三次（约 3.8 小时）；`--set smoke` 只跑 A@5m（2 分钟），`--set full` 再加 C2 和 D（约 11.6 小时）；`--cells keeper:5m,keeper-control:1h --reps 3` 自选。它为每个 cell 起一个全新的无头 session、设好 TTL、等 mod 写出 run 记录后关掉，第一个 cell 失败或 meter 到 85% 就停，最后生成报告。
+去掉 `--dry-run` 即开跑。默认组是 A、B 各一次加 C1 每个 TTL 三次（约 3.8 小时）；`--set smoke` 只跑 A@5m（2 分钟），`--set full` 再加 C2 和 D（约 11.6 小时）；`--cells keeper:5m,keeper-control:1h --reps 3` 自选。它为每个 cell 起一个全新的无头 session、设好 TTL、等 mod 写出 run 记录后关掉，第一个 cell 失败或 meter 到 85% 就停，最后生成报告。改过 `dataDir` 的话用 `--data` 传同一个值，否则它等不到 run 记录。
 
 手动跑单个 cell：每个 cell 用一个**全新 session**，TTL 在启动前定好：
 
@@ -145,7 +145,7 @@ node scripts/keepalive-net.ts --prices '[["opus-5-5",{"input":4,"write5m":5,"wri
 
 对每一对相邻请求：间隔超过 TTL、前缀 ≥ `--min-prefix`（默认 40000）才计入；按 keeper 的阈值（5m 245 s / 1h 3120 s）模拟最多 `--max-idle` 次保活。省下的钱 = 下一次请求实际写入的 `cache_creation_input_tokens` ×（写价 − 读价），且只在下一次请求没有命中缓存时计；成本 = 每次保活按读价读整段前缀 + 少量输入/输出。价格是 API 等价 USD / 百万 token，默认值在脚本顶部，来源 platform.claude.com/docs/en/about-claude/pricing（2026-11-10 读取，与 `hooks/lib/pricing.ts` 同一张表），可用 `--prices` 覆盖。
 
-大转录默认按 `--max-bytes`（12 MB）和 `--max-total-bytes`（200 MB）跳过，跳过的数量会打印出来；要覆盖更多就调大这两个值。`--ttl auto` 用线程里最后一次可见的 5m/1h 拆分，mixed 按 1h；没有拆分时按 5m，并在输出里给出 `ttlDefaultedGaps`。
+大转录默认按 `--max-bytes`（12 MB）和 `--max-total-bytes`（200 MB）跳过，跳过的数量会打印出来；要覆盖更多就调大这两个值。`--ttl auto` 判断过期和保活时机用间隔之前最后一次可见的 5m/1h 拆分，重建的写价用下一次请求自己的拆分，mixed 按 1h；都没有拆分时按 5m，并在输出里给出 `ttlDefaultedGaps`。
 
 ## 已知限制
 
