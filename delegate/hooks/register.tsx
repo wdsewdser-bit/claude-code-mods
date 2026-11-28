@@ -395,6 +395,17 @@ type JobReply = {
   askTimeout?: boolean
   // 作业结束后还在跑的子进程（runner 在运行中记下的后代，只提醒、不替你杀）
   leftover?: { pid: number; name: string; cmd: string }[]
+  // stdin 关了之后才到、没送进去的插话（runner 收尾时从 inbox 取出来的原文）
+  undelivered?: string[]
+}
+
+const UNDELIVERED_MARK = '条插话在作业收尾时才到'
+/** 没送进去的插话单独一行：失败分支不显示 text，成功分支的 text 可能被截断，runner 写进 text 的那行都可能丢。 */
+const undeliveredNote = (reply: JobReply): string => {
+  const late = Array.isArray(reply.undelivered) ? reply.undelivered.filter(t => typeof t === 'string') : []
+  if (late.length === 0) return ''
+  const brief = late.map(t => (t.length > 120 ? `${t.slice(0, 120)}…` : t).replace(/\s+/g, ' ')).join(' / ')
+  return `\n⚠ 有 ${late.length} ${UNDELIVERED_MARK}、没送进去：${brief}；要它处理就用 resume 重发`
 }
 
 // 进程成功（ok）不等于任务完成：把任务终态和实际模型单独说一行，附在返回文本末尾。
@@ -539,7 +550,7 @@ const saveProvider = async ($: EngineInterface, models?: string[]): Promise<void
   if (!d.pName.trim()) { await setFlash($, '名称不能为空'); return }
   if (!d.pUrl.trim()) { await setFlash($, 'base-url 不能为空'); return }
   if (!existing && !d.pKey.trim()) { await setFlash($, '新增供应商需要填 key'); return }
-  await admin($, 'save', { id, name: d.pName, protocol: editProtocol, baseUrl: d.pUrl, ...(d.pKey.trim() ? { key: d.pKey.trim() } : {}), models: models || existing?.models || [] })
+  await admin($, 'save', { id, name: d.pName, protocol: editProtocol, baseUrl: d.pUrl.trim(), ...(d.pKey.trim() ? { key: d.pKey.trim() } : {}), models: models || existing?.models || [] })
   const config = await loadConfig($)
   await saveConfig($, { ...config, providers: [...config.providers.filter(p => p.id !== id), { id, name: d.pName.trim() }] })
   editId = id
@@ -1164,6 +1175,16 @@ const readStatus = async ($: EngineInterface, dir: string): Promise<JobStatusFil
   }
 }
 
+// normalizeStatus 不带 inputClosed：直接看原始 status.json。读不到就当没关。
+const inputClosedIn = async ($: EngineInterface, dir: string): Promise<boolean> => {
+  try {
+    const raw = JSON.parse(await $.fs.read(`${dir}/status.json`)) as { inputClosed?: unknown } | null
+    return raw?.inputClosed === true
+  } catch {
+    return false
+  }
+}
+
 const readResult = async ($: EngineInterface, dir: string): Promise<JobReply | undefined> => {
   try {
     const raw = JSON.parse(await $.fs.read(`${dir}/result.json`)) as unknown
@@ -1556,17 +1577,19 @@ const settle = async (
     left.length === 0
       ? ''
       : `\n⚠ 有 ${left.length} 个子进程在作业结束后还在运行：${left.map(p => `${p.pid} ${p.name} ${p.cmd}`.trim()).join('，')}，确认没用了就 taskkill //PID <pid> //F`
+  const lateNote = undeliveredNote(reply)
   if (!reply.ok) {
     const changes = record.mode === 'work' && reply.error !== 'cancelled' ? await changesIn($, record.cwd, record.at) : ''
-    return { result: `${head}\n失败：${reply.error ?? reply.text ?? '未知原因'}${changes}${tail}${leftoverNote}${usageNote === '' ? '' : `\n${usageNote}`}`, isError: true }
+    return { result: `${head}\n失败：${reply.error ?? reply.text ?? '未知原因'}${changes}${tail}${leftoverNote}${lateNote}${usageNote === '' ? '' : `\n${usageNote}`}`, isError: true }
   }
-  const text = reply.text ?? ''
+  // runner 也把这行写进了 text：去掉它，统一放到截断之后单独一行，免得重复或被截掉。
+  const text = lateNote === '' ? (reply.text ?? '') : (reply.text ?? '').split('\n').filter(l => !(l.startsWith('⚠ 有 ') && l.includes(UNDELIVERED_MARK))).join('\n')
   // 请示没等到回复就结束了：通知里点明，别当成正常完成。
   const askNote = reply.askTimeout === true ? ASK_END_NOTE : ''
 
   return {
     ...(reply.askTimeout === true ? { askTimeout: true as const } : {}),
-    result: `${head}\n${askNote}${text.length > MAX_REPLY ? `${text.slice(0, MAX_REPLY)}\n…（已截断）` : text}${tail}${usageNote === '' ? '' : `\n${usageNote}`}`,
+    result: `${head}\n${askNote}${text.length > MAX_REPLY ? `${text.slice(0, MAX_REPLY)}\n…（已截断）` : text}${tail}${lateNote}${usageNote === '' ? '' : `\n${usageNote}`}`,
   }
 }
 
@@ -1873,6 +1896,11 @@ const sendAction = async (
       result: 'delegate: 这个作业不是流式输入启动的（旧版本），插不了话；用 delegate_cancel 结束它再 resume 把要求写进 task。',
       isError: true,
     }
+  }
+  // runner 已关了 stdin（正在收尾）：再投进 inbox 也没人读。看 inputClosed，不看 phase。
+  if (await inputClosedIn($, dir)) {
+    const hint = rec.sessionId === null ? '等它结束后重新派' : `等它结束后用 resume ${rec.sessionId}，把要求写进 task`
+    return { result: `delegate: ${rec.jobId} 正在收尾，已经不收插话了；${hint}。`, isError: true }
   }
   const file = `${dir}/inbox/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
   try {
@@ -3378,9 +3406,12 @@ export const register: Register = on => {
     const gptModels = gptProvider === undefined ? [] : gptProvider.models.map(m => gptShownModel(config, m, gptSource))
     const subscriptionRows = <Box flexDirection="column" overflow="hidden">{quotaRows}<Box gap={1}>{gptControls}</Box><Text wrap="truncate-middle">{loginUrl}</Text>{gptRows}</Box>
     // 缓存保活：只有自定义来源才显示（订阅的额度按次算，没有冷续费这一说）。
-    const keepaliveCost = keepaliveInfo === undefined ? '' : keepaliveInfo.costToday < 0.01 ? keepaliveInfo.costToday.toFixed(4) : keepaliveInfo.costToday.toFixed(2)
+    // --status 可能只回 ok:true 而缺字段：缺的数显示成 ?，不能让整块面板抛错。
+    const kaNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+    const kaCost = kaNum(keepaliveInfo?.costToday)
+    const keepaliveCost = kaCost === undefined ? '?' : kaCost < 0.01 ? kaCost.toFixed(4) : kaCost.toFixed(2)
     const keepaliveRow = <Box flexDirection="column" overflow="hidden">
-      <Text wrap="truncate-end">{keepaliveInfo === undefined ? '缓存保活：读取中…' : `缓存保活：${keepaliveInfo.sessions} 个会话 · 今日重放 ${keepaliveInfo.replaysToday} 次 · 约 $${keepaliveCost}`}</Text>
+      <Text wrap="truncate-end">{keepaliveInfo === undefined ? '缓存保活：读取中…' : `缓存保活：${kaNum(keepaliveInfo.sessions) ?? '?'} 个会话 · 今日重放 ${kaNum(keepaliveInfo.replaysToday) ?? '?'} 次 · 约 $${keepaliveCost}`}</Text>
       <Select
         key="gpt-keepalive"
         label="缓存保活"
