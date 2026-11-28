@@ -9,6 +9,7 @@
 
 import { repliesAnswered, stripInjected } from './history.ts'
 import type { HistoryRecord } from './types.ts'
+import { MOD_NOTE_HEADS } from './types.ts'
 
 /** One decision a person stated, as the handoff carries it. */
 export type Decision = {
@@ -164,6 +165,24 @@ const PASTED_UNCLOSED = /<pasted_content\b[^>]*>[\s\S]*$/
 
 const stripPasted = (text: string): string => text.replace(PASTED_BLOCK, '\n').replace(PASTED_UNCLOSED, '\n')
 
+/**
+ * A held message this mod submitted again carries the mod's own notes on its last lines
+ * (where its images were saved, which attachments were lost). They sit in the person's
+ * row, yet the person never said "不要猜测" or "无法保留": only that trailing run is cut,
+ * so a line of the person's own that happens to open the same way is kept.
+ */
+const isModNote = (line: string): boolean =>
+  Object.values(MOD_NOTE_HEADS).some(head => line.trimStart().startsWith(head))
+
+const stripModNotes = (text: string): string => {
+  const lines = text.split('\n')
+  let end = lines.length
+  while (end > 0 && (lines[end - 1]?.trim() === '' || isModNote(lines[end - 1] ?? ''))) end -= 1
+  if (!lines.slice(end).some(isModNote)) return text
+
+  return lines.slice(0, end).join('\n')
+}
+
 /** A heading or a table row is document furniture, never a sentence a person decided in. */
 const DOCUMENT_LINE = /^(?:#{1,6}\s|\|)/
 
@@ -241,7 +260,7 @@ export const extractDecisions = (
   const byKey = new Map<string, Decision>()
   for (const row of people) {
     if (revoked.has(row.seq)) continue
-    const text = stripPasted(stripInjected(row.text))
+    const text = stripModNotes(stripPasted(stripInjected(row.text)))
     if (text.trim() === '') continue
     let taken = 0
     for (const sentence of sentencesOf(text)) {
