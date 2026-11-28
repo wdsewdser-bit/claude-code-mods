@@ -51,6 +51,10 @@ export type Pending = {
   initiator?: boolean
   interrupted?: Interrupted[]
   others?: OtherSession[]
+  /** The worker waits this long after `ts` before it restarts; freshness counts from then. */
+  delaySeconds?: number
+  /** Stamped by the worker once it has stopped the desktop; absent until the restart really happened. */
+  restartedAt?: number
 }
 
 export type SessionInfo = {
@@ -77,7 +81,9 @@ export type Digest = {
   notifications: { taskId: string; toolUseId: string; interim?: boolean }[]
   monitors: { id: string; detail: string; at?: number }[]
   wakeups: { id: string; detail: string; stop: boolean }[]
-  crons: { id: string; detail: string }[]
+  /** `result` is the CronCreate tool_result text, which names the job id CronDelete takes. */
+  crons: { id: string; detail: string; at?: number; result?: string }[]
+  /** CronDelete's input id: the job id CronCreate returned, not a tool_use id. */
   cronDeletes: string[]
   lastHumanIndex: number
   lastWakeIndex: number
@@ -209,7 +215,7 @@ export function digestFromLines(lines: readonly string[]): Digest {
         } else if (name === 'Monitor') {
           digest.monitors.push({ id, detail: String(block.input?.command ?? block.input?.description ?? ''), at: index })
         } else if (name === 'CronCreate') {
-          digest.crons.push({ id, detail: String(block.input?.cron ?? block.input?.prompt ?? '').slice(0, 120) })
+          digest.crons.push({ id, detail: String(block.input?.cron ?? block.input?.prompt ?? '').slice(0, 120), at: index })
         } else if (name === 'CronDelete') {
           digest.cronDeletes.push(String(block.input?.id ?? ''))
         }
@@ -219,6 +225,11 @@ export function digestFromLines(lines: readonly string[]): Digest {
         const text = blockText(block)
         // Delegate can append several undelivered completion notices to its next tool result.
         if (toolUse?.name.startsWith('mcp__delegate__')) recordDelegateDones(text)
+        // Keep the whole result rather than guess its wording: CronDelete names the job id in it.
+        if (toolUse?.name === 'CronCreate') {
+          const cron = digest.crons.find(item => item.id === String(block.tool_use_id ?? ''))
+          if (cron) cron.result = text
+        }
         const bash = BACKGROUND_BASH.exec(text)
         if (bash?.[1]) {
           digest.backgroundBash.push({
@@ -328,7 +339,12 @@ export function judgeTranscript(
     add({ type: 'schedule-wakeup', id: wakeup.id, detail: wakeup.detail })
   }
   for (const cron of digest.crons) {
-    if (!digest.cronDeletes.includes(cron.id)) add({ type: 'cron', id: cron.id, detail: cron.detail })
+    // Crons live in the session's memory only, like a background Bash: a long silence or an
+    // earlier restart already ended them.
+    if (stale || old(cron)) continue
+    const tokens = (cron.result ?? '').split(/[^A-Za-z0-9_-]+/)
+    const deleted = digest.cronDeletes.some(id => !!id && (id === cron.id || tokens.includes(id)))
+    if (!deleted) add({ type: 'cron', id: cron.id, detail: cron.detail })
   }
 
   if (!stale && digest.lastRecordType === 'api-request') {
@@ -416,6 +432,7 @@ export function buildPending(
   current: { sessionId: string; cwd: string; message: string },
   discovered: readonly SessionInfo[],
   now: number,
+  delaySeconds = 0,
 ): Pending[] {
   const others: OtherSession[] = discovered
     .filter(info => info.sessionId !== current.sessionId)
@@ -439,6 +456,7 @@ export function buildPending(
       wake: true,
       message: buildWakeMessage(current.message, others),
       ts: now,
+      delaySeconds,
       state: 'working',
       reason: '发起重启的会话',
       initiator: true,
@@ -521,7 +539,17 @@ export function isFresh(entry: Pending, now: number): boolean {
   const age = now - entry.ts
   if (!Number.isFinite(age)) return false
   if (age < -CLOCK_SKEW_MS) return false
-  return age <= MAX_AGE_MS
+  // ts is written at the call; the restart itself only starts delaySeconds later.
+  return age <= MAX_AGE_MS + (entry.delaySeconds ?? 0) * 1000
+}
+
+/**
+ * session.start also fires inside the old process (an enable, a worker
+ * respawn, a reload), so only the worker's stamp, written after it stopped the
+ * desktop, says this start follows the restart.
+ */
+export function isRestarted(entry: Pending): boolean {
+  return typeof entry.restartedAt === 'number' && entry.restartedAt >= entry.ts
 }
 
 function validEntry(value: unknown): Pending | null {
@@ -555,6 +583,8 @@ function validEntry(value: unknown): Pending | null {
     wake: v.wake === true,
     message: typeof v.message === 'string' ? v.message : '',
     ts: v.ts,
+    delaySeconds: typeof v.delaySeconds === 'number' && Number.isFinite(v.delaySeconds) && v.delaySeconds > 0 ? v.delaySeconds : undefined,
+    restartedAt: typeof v.restartedAt === 'number' && Number.isFinite(v.restartedAt) ? v.restartedAt : undefined,
     state: typeof v.state === 'string' ? v.state : undefined,
     reason: typeof v.reason === 'string' ? v.reason : undefined,
     initiator: v.initiator === true,
@@ -665,20 +695,31 @@ export async function launchWorker(
 
 type ToolInput = { message?: unknown; delaySeconds?: unknown; wakeTaskId?: unknown }
 
-/** How long after the first call the one-shot wake task fires. */
+/** How long after the first call the one-shot wake task fires, at least. */
 export const WAKE_TASK_LEAD_MS = 45 * 1000
 
 /** The restart must land at least this long before the wake task fires. */
 export const WAKE_TASK_MARGIN_MS = 10 * 1000
 
+/** Time left for create_scheduled_task and the second call. */
+export const WAKE_TASK_SLACK_MS = 30 * 1000
+
+/** The lead in whole seconds: a longer delay pushes the wake task out with it. */
+export function wakeTaskLeadSeconds(delaySeconds: number): number {
+  const ms = Math.max(WAKE_TASK_LEAD_MS, delaySeconds * 1000 + WAKE_TASK_MARGIN_MS + WAKE_TASK_SLACK_MS)
+  return Math.ceil(ms / 1000)
+}
+
 /**
  * Milliseconds left before the wake task fires, read back from the task id
- * (cc-restart-wake-<ms>), or null when the id is not one we generated.
+ * (cc-restart-wake-<ms>, or cc-restart-wake-<ms>-<lead seconds> when the lead
+ * is not the default), or null when the id is not one we generated.
  */
 export function wakeTaskRemainingMs(taskId: string, now: number): number | null {
-  const m = /^cc-restart-wake-(\d+)$/.exec(taskId)
+  const m = /^cc-restart-wake-(\d+)(?:-(\d+))?$/.exec(taskId)
   if (!m) return null
-  return Number(m[1]) + WAKE_TASK_LEAD_MS - now
+  const lead = m[2] ? Number(m[2]) * 1000 : WAKE_TASK_LEAD_MS
+  return Number(m[1]) + lead - now
 }
 
 /** ISO 8601 with the local UTC offset, as create_scheduled_task's fireAt wants. */
@@ -697,13 +738,18 @@ export function localIso(ms: number): string {
  * send_message starts a closed session. So the initiator schedules a one-shot
  * task that messages it back after the restart.
  */
-export function wakeTaskPlan(localId: string, now: number): { taskId: string; fireAt: string; prompt: string } {
-  const taskId = `cc-restart-wake-${now}`
+export function wakeTaskPlan(
+  localId: string,
+  now: number,
+  delaySeconds = DEFAULT_DELAY_SECONDS,
+): { taskId: string; fireAt: string; prompt: string } {
+  const lead = wakeTaskLeadSeconds(delaySeconds)
+  const taskId = lead * 1000 === WAKE_TASK_LEAD_MS ? `cc-restart-wake-${now}` : `cc-restart-wake-${now}-${lead}`
   const prompt =
     `只做一件事：调用 mcp__ccd_session_mgmt__send_message（未加载就先用 ToolSearch 加载 select:mcp__ccd_session_mgmt__send_message），` +
     `session_id 填 ${localId}，message 填「[cc-restart] 桌面版已重启，这条消息由一次性定时任务 ${taskId} 代发，用来重新打开你这个会话。」。` +
     `发送后用一句话报告送达结果，不做任何其他事情。`
-  return { taskId, fireAt: localIso(now + WAKE_TASK_LEAD_MS), prompt }
+  return { taskId, fireAt: localIso(now + lead * 1000), prompt }
 }
 
 /**
@@ -858,11 +904,18 @@ export const register: Register = on => {
         await appendLog($, dir, `no entry for this session (pending=${entries.length})`)
         return next(e)
       }
-      if (mine.wake && isFresh(mine, Date.now())) {
+      const fresh = isFresh(mine, Date.now())
+      if (fresh && !isRestarted(mine)) {
+        // A reload or respawn before the worker stopped the desktop: leave the
+        // entry for the start after the real restart.
+        await appendLog($, dir, `entry for session=${sessionId} not stamped by the worker yet; leaving it`)
+        return next(e)
+      }
+      if (mine.wake && fresh) {
         await $.prompt.submit({ text: mine.message })
         await appendLog($, dir, `woke session=${sessionId} after ${Date.now() - mine.ts}ms`)
       } else {
-        await appendLog($, dir, `no wake for session=${sessionId}: wake=${mine.wake} fresh=${isFresh(mine, Date.now())}`)
+        await appendLog($, dir, `no wake for session=${sessionId}: wake=${mine.wake} fresh=${fresh}`)
       }
       const script = await workerScript($)
       if (script) await consumeEntry($, script, dir, sessionId)
@@ -944,12 +997,14 @@ async function restartTool($: any, e: any): Promise<{ result: any; text: string 
     // The second call finds the plan on disk, so a stale tool schema that
     // drops wakeTaskId still reaches the real restart.
     let wakeTaskId = inputWakeTaskId
+    let staleTaskId = ''
     if (!wakeTaskId) {
       const planned = await readWakePlan($, dir)
       // A plan left behind by an abandoned first step has run out of time:
       // drop it and start over instead of failing on wake-task-missing forever.
       const left = planned ? wakeTaskRemainingMs(planned.taskId, Date.now()) : null
       if (planned && left !== null && left < delaySeconds * 1000 + WAKE_TASK_MARGIN_MS) {
+        staleTaskId = planned.taskId
         await clearWakePlan($, dir)
       } else if (planned) {
         wakeTaskId = planned.taskId
@@ -957,18 +1012,24 @@ async function restartTool($: any, e: any): Promise<{ result: any; text: string 
     }
 
     if (!wakeTaskId) {
+      // A task already built from the dropped plan would fire while the desktop is still open.
+      const staleNote = staleTaskId
+        ? `上一次的计划 ${staleTaskId} 已作废：如果已经按它建了定时任务，先用 mcp__scheduled-tasks__delete_scheduled_task 删掉 ${staleTaskId}，否则它会在桌面版还开着时触发。`
+        : ''
+      const staleResult = staleTaskId ? { staleTaskId } : {}
       if (!selfLocalId) {
         return {
-          result: { error: 'no-local-id' },
-          text: 'cc-restart 未重启：找不到本会话的桌面版 local_ 会话 id，重启后没法自动唤醒。要重启的话，带 wakeTaskId: "none" 再调用一次（重启后需要用户手动打开本会话）。',
+          result: { error: 'no-local-id', ...staleResult },
+          text: `${staleNote}cc-restart 未重启：找不到本会话的桌面版 local_ 会话 id，重启后没法自动唤醒。要重启的话，带 wakeTaskId: "none" 再调用一次（重启后需要用户手动打开本会话）。`,
         }
       }
       const now = Date.now()
-      const plan = wakeTaskPlan(selfLocalId, now)
+      const plan = wakeTaskPlan(selfLocalId, now, delaySeconds)
       await writeWakePlan($, dir, { taskId: plan.taskId, ts: now })
       return {
-        result: { ok: false, step: 'create-wake-task', ...plan },
+        result: { ok: false, step: 'create-wake-task', ...plan, ...staleResult },
         text:
+          staleNote +
           `cc-restart 还没重启。请先调用 mcp__scheduled-tasks__create_scheduled_task，参数：taskId=${plan.taskId}，fireAt=${plan.fireAt}，notifyOnCompletion=false，` +
           `description=cc-restart 重启后唤醒发起会话，prompt 原样用下面这段：\n${plan.prompt}\n` +
           `建好后立刻再调用一次本工具（参数同这次，不需要 wakeTaskId），就真正重启。计划已记在 ${wakePlanPath(dir)}。定时任务会在桌面版重启后补跑，用 send_message 重新打开你这个会话。`,
@@ -999,7 +1060,7 @@ async function restartTool($: any, e: any): Promise<{ result: any; text: string 
       wakeTaskId && wakeTaskId !== 'none'
         ? `${baseMessage}\n\n（唤醒用的一次性定时任务 ${wakeTaskId} 已经跑完，可以用 mcp__scheduled-tasks__delete_scheduled_task 删除它。）`
         : baseMessage
-    const entries = buildPending({ sessionId, cwd, message }, discovered, Date.now())
+    const entries = buildPending({ sessionId, cwd, message }, discovered, Date.now(), delaySeconds)
     try {
       await writePending($, dir, entries)
       const launched = await launchWorker($, script, dir, delaySeconds)
