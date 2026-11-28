@@ -1127,7 +1127,13 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
   let ownCostly: Record<string, SharedCost> | null = {}
   /** The messages held back and not yet delivered, as held.json has them. */
   let held: HeldItem[] = []
-  const heldJson = (): string => JSON.stringify({ items: held })
+  /**
+   * Held messages an earlier run left in a held.json that could only be read after the load
+   * (see `reclaim`). They are leftovers, not this run's: kept on disk, never handed out to be
+   * re-sent, and told to the person by the next load's leftover notice like any other.
+   */
+  let leftoverHeld: HeldItem[] = []
+  const heldJson = (): string => JSON.stringify({ items: [...leftoverHeld, ...held] })
 
   const readText = async (path: string): Promise<string | null> => {
     try {
@@ -1340,9 +1346,8 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     if (path === pathIn('meta.json')) mergeMeta(text)
     else if (path === pathIn('ledger.jsonl')) mergeLedger(text)
     else if (path === pathIn(HELD_FILE)) {
-      const disk = heldFrom(text)
-      const ids = new Set(disk.map(item => item.id))
-      held = [...disk, ...held.filter(item => !ids.has(item.id))]
+      const mine = new Set(held.map(item => item.id))
+      leftoverHeld = heldFrom(text).filter(item => !mine.has(item.id))
     } else if (path === pathIn(DECISION_FILE)) {
       for (const record of parseJsonl<DecisionRevoke>(text ?? '')) {
         if (Number.isInteger(record.seq) && record.seq > 0 && !revokes.has(record.seq)) revokes.set(record.seq, record)
@@ -1392,6 +1397,12 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
           return false
         }
         untrusted.delete(path)
+        // Changes kept back while the file could not be read go out now, whoever reclaimed it:
+        // a reclaim that writes nothing itself must not leave them in memory alone.
+        if (deferred.delete(path)) {
+          const text = ownText(path)
+          if (text !== undefined) void queue.push(path, text)
+        }
       }
 
       return true
@@ -3471,12 +3482,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
   const flush = async (): Promise<void> => {
     await ensureLoaded()
     // Own files that failed to read at load are read once more; what memory changed since goes out merged.
-    for (const path of [...untrusted]) {
-      if (!(await reclaim(path)) || !deferred.has(path)) continue
-      deferred.delete(path)
-      const text = ownText(path)
-      if (text !== undefined) void queue.push(path, text)
-    }
+    for (const path of [...untrusted]) await reclaim(path)
     await queue.idle()
     if (failedWrites.size === 0) return
     // Only with the queue empty: a queued newer text for the same path would be overwritten by the old one.
@@ -3495,7 +3501,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     await ensureLoaded()
     // A held.json that cannot be read yet is not written over: the message goes in as usual.
     if (!(await reclaim(pathIn(HELD_FILE)))) return null
-    const id = held.reduce((top, item) => Math.max(top, item.id), 0) + 1
+    const id = [...leftoverHeld, ...held].reduce((top, item) => Math.max(top, item.id), 0) + 1
     held = [
       ...held,
       {
@@ -3535,7 +3541,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
 
   // An own file that still cannot be read counts too: memory holds it only in part.
   const unsaved = (): string[] =>
-    [...new Set([...failedWrites.keys(), ...untrusted])]
+    [...new Set([...failedWrites.keys(), ...untrusted, ...deferred])]
       .filter(path => path.startsWith(`${root}/`))
       .map(path => path.slice(root.length + 1))
       .sort()

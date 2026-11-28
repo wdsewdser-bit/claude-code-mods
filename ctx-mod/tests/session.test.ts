@@ -3283,4 +3283,48 @@ describe('an own file that fails to read at load', () => {
     await reopened.flush()
     expect(box.files.get(`${DIR}/held.json`)).toBe(original)
   })
+
+  test('an entry kept back lands even when the read succeeds again through a reclaim that writes nothing itself', async () => {
+    const box = makeIo()
+    const first = await freshSession(box)
+    for (const seq of [1, 2]) await first.ledgerAppend(open(seq), env(10_000))
+    await first.flush()
+
+    const { io, state } = flaky(box, [`${DIR}/ledger.jsonl`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    await reopened.ledgerAppend(open(3), env(10_000))
+    state.failing = false
+    // Nothing pending: the merge reads the ledger again and returns without writing.
+    await reopened.mergeBackfill()
+    await reopened.flush()
+
+    expect(readLedger(box).map(entry => entry.task_id)).toEqual(['t1', 't2', 't3'])
+    expect(reopened.unsaved()).toEqual([])
+  })
+
+  test('held messages found only on a later read are leftovers: kept on disk, never handed out to be re-sent', async () => {
+    const box = makeIo()
+    const first = createSession(DIR, box.io, DEFAULTS)
+    await first.ready()
+    await first.hold('上次留下的')
+    await first.flush()
+
+    const { io, state } = flaky(box, [`${DIR}/held.json`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    state.failing = false
+    const id = await reopened.hold('这次的')
+    await reopened.flush()
+
+    expect(id).toBe(2)
+    expect(reopened.heldItems().map(item => item.text)).toEqual(['这次的'])
+    await reopened.release(2)
+    const held = JSON.parse(box.files.get(`${DIR}/held.json`) ?? '{}') as { items: { id: number; text: string }[] }
+    expect(held.items.map(item => [item.id, item.text])).toEqual([[1, '上次留下的']])
+    // The next load sees it as any leftover, which is told to the person rather than re-sent.
+    const later = createSession(DIR, box.io, DEFAULTS)
+    await later.ready()
+    expect(later.heldItems().map(item => item.text)).toEqual(['上次留下的'])
+  })
 })
