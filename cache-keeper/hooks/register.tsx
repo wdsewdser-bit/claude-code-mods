@@ -76,6 +76,8 @@ const TICK_MS = 5_000
 const CHUNK_ROWS = 1_000
 const MIN_VERSION = [2, 1, 242] as const
 const DEFAULT_FIXTURE_TOKENS = 60_000
+// Also the cap when maxIdleKeepalives is 0 and the model has no price to break even by.
+const DEFAULT_MAX_IDLE_KEEPALIVES = 3
 const STALE_MS = 14 * 24 * 3_600_000
 // One place for every session, whatever project it runs in.
 const DEFAULT_DATA_DIR = '~/.claude/cache-keeper'
@@ -236,7 +238,7 @@ const readConfig = (options: PluginOptions): Config => ({
   ttl1hKeepaliveAtSec: numberOf(options.ttl1hKeepaliveAtSec, 3_120),
   maxRateLimitPercent: numberOf(options.maxRateLimitPercent, 90),
   maxConsecutiveProbeFailures: numberOf(options.maxConsecutiveProbeFailures, 2),
-  maxIdleKeepalives: numberOf(options.maxIdleKeepalives, 3),
+  maxIdleKeepalives: numberOf(options.maxIdleKeepalives, DEFAULT_MAX_IDLE_KEEPALIVES),
   bridgeEnabled: booleanOf(options.bridgeEnabled, true),
   bridgeAtPercent: numberOf(options.bridgeAtPercent, 90),
   weeklyHandoffAtPercent: numberOf(options.weeklyHandoffAtPercent, 98),
@@ -463,6 +465,8 @@ const boot = async ($: EngineInterface): Promise<Session> => {
         pingAt: null,
         isPingAnswered: false,
         isPingMissed: false,
+        shadowLastAt: typeof one.shadowLastAt === 'number' ? one.shadowLastAt : null,
+        shadowKeepalives: numberOf(one.shadowKeepalives, 0),
       })
     }
     if (isRecord(saved.run)) {
@@ -476,7 +480,23 @@ const boot = async ($: EngineInterface): Promise<Session> => {
           : run.warnings,
       }
     }
-    s.rows = parseJsonl<EventRow>(await attempt(() => $.fs.read(eventsPath(s)), ''))
+  }
+
+  // A flush rewrites the whole chunk file from memory, so never write to one
+  // whose rows were not loaded: the record may be gone (swept after 14 days
+  // idle, then resumed) or the read may fail. Go on from the last chunk on
+  // disk, and past it when it is there but cannot be read.
+  const prefix = `events-${id}-`
+  for (const entry of await attempt(() => $.fs.list(`${config.dataDir}/raw`), [])) {
+    if (!entry.name.startsWith(prefix) || !entry.name.endsWith('.jsonl')) continue
+    const n = Number(entry.name.slice(prefix.length, -'.jsonl'.length))
+    if (Number.isInteger(n) && n > s.chunk) s.chunk = n
+  }
+  const text = await attempt<string | null>(() => $.fs.read(eventsPath(s)), null)
+  if (text !== null) {
+    s.rows = parseJsonl<EventRow>(text)
+  } else if (await attempt(() => $.fs.exists(eventsPath(s)), true)) {
+    s.chunk += 1
   }
 
   const now = await attempt(() => $.clock.now(), 0)
@@ -565,7 +585,7 @@ const syncKeeper = (s: Session): void => {
     s.keeper.idleKeepaliveBudget =
       s.keeper.ttl === null
         ? null
-        : (breakEvenKeepalives(s.model, s.keeper.ttl) ?? null)
+        : (breakEvenKeepalives(s.model, s.keeper.ttl) ?? DEFAULT_MAX_IDLE_KEEPALIVES)
   }
 }
 
@@ -896,6 +916,8 @@ const agentStepped = (
     pingAt: null,
     isPingAnswered: false,
     isPingMissed: false,
+    shadowLastAt: null,
+    shadowKeepalives: 0,
   }
   agent.lastActivityAt = startedAt
   agent.prefixTokens =
@@ -906,6 +928,8 @@ const agentStepped = (
   if (agent.pingAt === null) {
     // A real run: its idle stretch starts over.
     agent.keepalives = 0
+    agent.shadowKeepalives = 0
+    agent.shadowLastAt = null
     return ''
   }
   if (!agent.isPingAnswered) {
@@ -1015,8 +1039,17 @@ const keepAgents = async (
       if (!agent.isRunning && now - agent.pingAt > PING_TIMEOUT_MS) s.agents.delete(id)
       continue
     }
+    // Shadow mode decides by its own simulated clock, so the real one is
+    // still where it was once the switch is turned off.
+    const view = config.shadowMode
+      ? {
+          ...agent,
+          lastActivityAt: agent.shadowLastAt ?? agent.lastActivityAt,
+          keepalives: agent.shadowKeepalives,
+        }
+      : agent
     const decision = decideAgent(
-      agent,
+      view,
       now,
       s.subagent.ttl,
       config,
@@ -1032,11 +1065,12 @@ const keepAgents = async (
     const agent = s.agents.get(due)
     if (agent === undefined) return
     // Advance its simulated clock so the next would-have waits a full
-    // threshold again, exactly as a delivered ping would have.
-    agent.keepalives += 1
-    agent.lastActivityAt = now
+    // threshold again, exactly as a delivered ping would have. The real
+    // keepalives and lastActivityAt stay untouched.
+    agent.shadowKeepalives += 1
+    agent.shadowLastAt = now
     s.shadowWouldHave += 1
-    await recordWouldHave($, s, now, s.subagent.ttl, due, agent.prefixTokens, agent.keepalives)
+    await recordWouldHave($, s, now, s.subagent.ttl, due, agent.prefixTokens, agent.shadowKeepalives)
     return
   }
   await pingAgent($, s, due, now)
@@ -1644,7 +1678,13 @@ const statusText = async ($: EngineInterface, s: Session): Promise<string> => {
   const budget =
     view.keeper.idleKeepaliveBudget === null
       ? 'unbounded'
-      : `${view.keeper.idleKeepaliveBudget}${config.maxIdleKeepalives > 0 ? '' : ' (API break-even)'}`
+      : `${view.keeper.idleKeepaliveBudget}${
+          config.maxIdleKeepalives > 0
+            ? ''
+            : s.keeper.ttl !== null && breakEvenKeepalives(s.model, s.keeper.ttl) !== undefined
+              ? ' (API break-even)'
+              : ' (model unpriced, default)'
+        }`
   const meter =
     usage === undefined || usage.rateLimits.length === 0
       ? 'no reading (not a subscription, or no response yet)'
@@ -2026,8 +2066,8 @@ export const register: Register = (on, options) => {
         for (const id of s.quiet.keys()) {
           if (!e.text.includes(id)) continue
           s.quiet.delete(id)
-          // This notice is the one the keep-warm subagent's background count was waiting for; the early return below skips the decrement.
-          if (s.backgroundPending > 0) s.backgroundPending -= 1
+          // The ping went through $.session.send and was never counted in
+          // backgroundPending: returning here skips the decrement below.
           await save($, s)
           return { drop: `cache-keeper kept subagent ${id.slice(0, 8)} warm` }
         }
@@ -2165,7 +2205,12 @@ export const register: Register = (on, options) => {
         s.lastRealAt = startedAt
         s.keeper.cachedPrefixTokens =
           usage.cache_read_input_tokens + usage.cache_creation_input_tokens
+        // Any main-thread request ends the idle stretch, whoever started the
+        // turn (a task-notification, our own wrap-up): the next stretch asks
+        // for a fresh snapshot.
         s.keeper.idleKeepalives = 0
+        s.keeper.snapshotAttempts = 0
+        s.keeper.isSnapshotParsed = false
         s.keeper.consecutiveFailures = 0
         s.isAnchorExpiryNoted = false
         if (s.run !== null && tag === undefined) {
@@ -2338,10 +2383,12 @@ export const register: Register = (on, options) => {
         const s = await booting
         await flush($, s)
         await save($, s)
-        if (e.reason === 'clear') {
-          // The process goes on under a new session id with no cache prefix:
-          // the keeper stays on and waits for a new baseline.
-          carriedEnabled = s.keeper.enabled
+        if (e.reason === 'clear' || e.reason === 'resume') {
+          // clear: the process goes on under a new session id with no cache
+          // prefix: the keeper stays on and waits for a new baseline.
+          // resume: another saved conversation takes over: it boots from its
+          // own s:<id>, not from this one's keeper, bridge or subagents.
+          if (e.reason === 'clear') carriedEnabled = s.keeper.enabled
           booting = undefined
         }
       }

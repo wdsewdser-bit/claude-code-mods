@@ -788,3 +788,79 @@ describe('ledger snapshot', () => {
     expect(await command($, 'status')).toContain('keepalives this idle stretch: 3 of 3')
   })
 })
+
+// ---- 回归：恢复别的会话、非用户回合、子代理保活通知、无价目表的模型 ----
+
+describe('session switches', () => {
+  test('a resume in the same process boots the resumed session from its own record', DEFAULTS, async ($, on) => {
+    const w = world(on, FIVE)
+    await boot($)
+    await turn($, 't1', 'hello')
+    const before = JSON.stringify(w.store.get('s:aaaaaaaa-1111'))
+    await $.session.end({ sessionId: 'aaaaaaaa-1111', reason: 'resume' } as never)
+    w.sessionId = 'bbbbbbbb-2222'
+    await w.clock.advance(60_000)
+    await turn($, 't2', 'other conversation')
+    expect(w.store.has('s:bbbbbbbb-2222')).toBe(true)
+    expect(JSON.stringify(w.store.get('s:aaaaaaaa-1111'))).toBe(before)
+    expect([...w.files.keys()].some(path => path.endsWith('/raw/events-bbbbbbbb-2222-0.jsonl'))).toBe(true)
+  })
+})
+
+describe('ledger snapshot after a turn nobody typed', () => {
+  test('a main turn a background notice started still gives the next stretch its snapshot', DEFAULTS, async ($, on) => {
+    const w = world(on, FIVE)
+    w.stepUsage = usage(90_000, 200)
+    w.forkTexts = [ANSWER]
+    await boot($)
+    await turn($, 't1', 'hello')
+    await w.clock.advance(290_000)
+    expect(w.forks).toHaveLength(1)
+    expect(w.forks[0]).toContain('JSON array')
+    // No composer prompt.submit: the turn came from a task-notification.
+    await turn($, 't2', '')
+    await w.clock.advance(290_000)
+    expect(w.forks).toHaveLength(2)
+    expect(w.forks[1]).toContain('JSON array')
+  })
+})
+
+describe('subagent keepalive notice', () => {
+  test('dropping it leaves the count of other background work alone', DEFAULTS, async ($, on) => {
+    const w = world(on, {
+      CLAUDE_CODE_PROMPT_CACHE_TTL: '1h',
+      CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: '1h',
+    })
+    w.agents = [{ id: 'agent-1', description: 'a worker', type: 'general-purpose', status: 'completed' }]
+    await boot($)
+    await turn($, 't1', 'work')
+    await $.classic.Stop({
+      stop_hook_active: false,
+      transcript_path: '/t/session.jsonl',
+      background_tasks: [{ id: 'bash-1' }],
+    } as never)
+    await turn($, 'a1', '', 'agent-1')
+    await w.clock.advance(3_120_000)
+    expect(w.sent).toHaveLength(1)
+    await turn($, 'a2', '', 'agent-1')
+    const dropped = await $.prompt.submit({
+      text: '<task-notification>\n<task-id>agent-1</task-id>\n<status>completed</status>\n<result>OK</result>\n</task-notification>',
+      wait: false,
+      origin: { kind: 'task-notification' },
+    } as never)
+    expect(dropped.drop).toContain('kept subagent agent-1 warm')
+    expect(await command($, 'status')).toContain('background: 1 in flight')
+  })
+})
+
+describe('break-even budget', () => {
+  test('a model missing from the price table falls back to the default cap', { timeoutMs: 20_000, options: { maxIdleKeepalives: 0 } }, async ($, on) => {
+    const w = world(on, FIVE)
+    w.model = 'claude-unpriced-9'
+    await boot($)
+    await turn($, 't1', 'hello')
+    await w.clock.advance(2_400_000)
+    expect(w.forks).toHaveLength(3)
+    expect(await command($, 'status')).toContain('of 3 (model unpriced, default)')
+  })
+})

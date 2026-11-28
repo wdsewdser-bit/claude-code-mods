@@ -106,4 +106,27 @@ describe('shadow mode', () => {
       shadow_ttl: '5m',
     })
   })
+
+  test("leaves a subagent's real clock and count untouched", SHADOW, async ($, on) => {
+    const w = world(on, FIVE)
+    w.agents = [
+      { id: 'agent-1', description: 'helper', type: 'general', status: 'completed' },
+    ]
+    await boot($)
+    await turn($, 't1', 'hello')
+    await turn($, 't2', 'do the thing', 'agent-1')
+    await w.clock.advance(490_000)
+
+    // Its own simulated clock still spaces the would-haves a threshold apart.
+    const rows = shadows(w).filter(row => row.agent_id === 'agent-1')
+    expect(rows.map(row => row.shadow_keepalive_index)).toEqual([1, 2])
+    const saved = w.store.get('s:aaaaaaaa-1111') as { agents: Record<string, unknown>[] }
+    expect(saved.agents[0]).toMatchObject({
+      id: 'agent-1',
+      lastActivityAt: START,
+      keepalives: 0,
+      shadowKeepalives: 2,
+      shadowLastAt: START + 490_000,
+    })
+  })
 })
