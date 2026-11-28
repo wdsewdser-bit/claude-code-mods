@@ -12,6 +12,7 @@
 // shown as skipped (not failed) when it exits 2, i.e. when it cannot find a claude binary to inspect. Any
 // failure exits 1.
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -20,21 +21,28 @@ const TIMEOUT_MS = 900000
 
 // Mods with bun-style .test.ts suites, in the order they are run.
 const PLUGIN_MODS = ['away-autopilot', 'cache-keeper', 'cc-restart', 'ctx-mod', 'delegate', 'dispatch-gate', 'effort-auto', 'ptc-run']
-// The same mods that also (or instead) have node:test files. read-dedup has only node:test files, so it is listed here
-// alone: a "claude plugin test read-dedup" run would report cannot import "node:test" by design.
-const NODE_TESTS = {
-  'read-dedup': ['read-dedup/tests/dedup.test.ts', 'read-dedup/tests/dedup01.test.ts', 'read-dedup/tests/bash.test.ts'],
-  'ptc-run': ['ptc-run/tests/broker.test.mjs', 'ptc-run/tests/readdedup.test.mjs'],
-  delegate: [
-    'delegate/tests/ask.test.mjs',
-    'delegate/tests/keepalive.test.mjs',
-    'delegate/tests/gpt-source.test.mjs',
-    'delegate/tests/cpa-admin.test.mjs',
-    'delegate/tests/run-delegate.test.mjs',
-  ],
+// Mods whose tests are node:test files only, .test.ts included: a "claude plugin test read-dedup" run would report
+// cannot import "node:test" by design.
+const NODE_ONLY_MODS = new Set(['read-dedup'])
+const readNames = (dir) => {
+  try {
+    return fs.readdirSync(path.join(root, dir)).sort()
+  } catch {
+    return []
+  }
+}
+// The node:test files the plugin test engine cannot run, found on disk rather than listed by hand so a new file is
+// never left out: <mod>/tests/*.test.mjs, run from the repo root, and <mod>/tests/*.node.mjs, run from the mod's own
+// directory (they resolve the mod's scripts/ against the working directory). Helpers such as ptc-run/tests/e2e-hook.mjs
+// match neither pattern. Each entry is { file, cwd }, both relative to the repo root.
+const NODE_TESTS = {}
+for (const mod of readNames('.')) {
+  const names = readNames(path.join(mod, 'tests')).filter((n) =>
+    NODE_ONLY_MODS.has(mod) ? n.endsWith('.test.ts') : n.endsWith('.test.mjs') || n.endsWith('.node.mjs'))
+  if (names.length) NODE_TESTS[mod] = names.map((n) => ({ file: mod + '/tests/' + n, cwd: n.endsWith('.node.mjs') ? mod : '.' }))
 }
 // Plain node:test files for the repo's own scripts; run only in the full run.
-const SCRIPT_TESTS = ['scripts/prune-data.test.mjs']
+const SCRIPT_TESTS = readNames('scripts').filter((n) => n.endsWith('.test.mjs')).map((n) => ({ file: 'scripts/' + n, cwd: '.' }))
 
 const argv = process.argv.slice(2)
 const noCompat = argv.includes('--no-compat')
@@ -71,9 +79,12 @@ const pluginItem = (mod) => {
 }
 
 // "node --test <file>" — the exit code is the verdict; the counters are only reported.
-const nodeItem = (file) => {
+const nodeItem = ({ file, cwd }) => {
   const started = Date.now()
-  const r = spawnSync(process.execPath, ['--test', file], { cwd: root, encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 64 << 20 })
+  const dir = path.join(root, cwd)
+  const r = spawnSync(process.execPath, ['--test', path.relative(dir, path.join(root, file))], {
+    cwd: dir, encoding: 'utf8', timeout: TIMEOUT_MS, maxBuffer: 64 << 20,
+  })
   const text = String(r.stdout || '') + String(r.stderr || '')
   const failM = /^\u2139\s+fail\s+(\d+)\s*$/m.exec(text)
   const passM = /^\u2139\s+pass\s+(\d+)\s*$/m.exec(text)

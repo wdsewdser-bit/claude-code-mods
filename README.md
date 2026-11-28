@@ -58,9 +58,9 @@ claude plugin validate <mod>
 claude plugin test <mod>
 ```
 
-read-dedup 的测试（`read-dedup/tests/*.ts`）、`ptc-run/tests/*.mjs` 和 `delegate/tests/*.test.mjs` 用的是 node:test，插件测试器会报 cannot import "node:test"，要直接 `node --test <文件>` 跑；`scripts/test-all.mjs` 已经包含这些。
+read-dedup 的测试（`read-dedup/tests/*.test.ts`）、各 mod 的 `tests/*.test.mjs` 和 `tests/*.node.mjs` 用的是 node:test，插件测试器会报 cannot import "node:test"，要直接 `node --test <文件>` 跑（`*.node.mjs` 要在 mod 目录下跑）；`scripts/test-all.mjs` 运行时按这些文件名自动收集，新加的文件不用登记。
 
-最后一项是 `scripts/mod-compat-check.ts` 的兼容性检查：把各 mod 用到的引擎事件 / `$` API 名和已安装的 claude 二进制比对，防止引擎升级后钩子静默失效。二进制路径运行时解析（`CLAUDE_BIN` → `where claude` / `which claude` → `npm root -g` 下的 `@anthropic-ai/claude-code/bin/`），找不到时该项显示 skipped、不算失败；`node scripts/test-all.mjs --no-compat` 可跳过。
+最后一项是 `scripts/mod-compat-check.ts` 的兼容性检查：把各 mod 用到的引擎事件 / `$` API 名和已安装的 claude 二进制比对，防止引擎升级后钩子静默失效。二进制路径运行时解析（`CLAUDE_BIN` → `where claude` / `which claude` → `npm root -g` 下的 `@anthropic-ai/claude-code/bin/`），找不到时该项显示 skipped、不算失败；`node scripts/test-all.mjs --no-compat` 可跳过。`$.plugin.root` 这类成员在二进制里没有字面量，要靠引擎加载 mod 时写出的 `.claude-plugin/types/` 核对；还没加载过任何 mod 时它们记为 UNVERIFIED（可疑，只有 `--strict` 才失败），不算 MISSING。
 
 ## 数据清理
 

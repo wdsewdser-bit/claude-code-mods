@@ -61,7 +61,7 @@ interface Usage {
 }
 
 interface Finding extends Usage {
-  status: 'ok' | 'dynamic' | 'substring' | 'missing'
+  status: 'ok' | 'dynamic' | 'substring' | 'unverified' | 'missing'
   detail: string
   declared: boolean
 }
@@ -120,6 +120,12 @@ function inComment(line: string, index: number): boolean {
   return trimmed.startsWith('*') || trimmed.startsWith('/*')
 }
 
+/** A test file: under a tests/ directory, or named *.test.* (e.g. hooks/away.test.ts beside register.ts). */
+function isTestFile(file: string): boolean {
+  return /\.test\.[cm]?[jt]sx?$/.test(path.basename(file)) ||
+    file.split(path.sep).includes('tests')
+}
+
 function isRegisterModule(file: string, text: string): boolean {
   if (file.split(path.sep).includes('hooks')) return true
   return text.includes('export const register')
@@ -136,8 +142,7 @@ function extractUsages(mod: ModInfo, root: string): Usage[] {
       continue
     }
     const lines = text.split(/\r?\n/)
-    const scope: 'source' | 'test' =
-      file.split(path.sep).includes('tests') ? 'test' : 'source'
+    const scope: 'source' | 'test' = isTestFile(file) ? 'test' : 'source'
     const registers = isRegisterModule(file, text)
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
@@ -339,6 +344,12 @@ function classify(usages: Usage[], counts: Map<string, number>,
     } else if (isDeclared) {
       status = 'substring'
       detail = 'not in the binary but declared in a mod .d.ts'
+    } else if (usage.kind === 'api' && contract === null) {
+      // Without the contract a $ member cannot be checked either way.
+      status = 'unverified'
+      detail = 'no quoted literal in the binary and no engine contract to ' +
+        'check it against; load a mod once so the engine writes ' +
+        '.claude-plugin/types/, or pass --contract FILE'
     }
     return { ...usage, status, detail, declared: isDeclared }
   })
@@ -477,9 +488,13 @@ function main(): number {
 
   const usages: Usage[] = []
   for (const mod of mods) usages.push(...extractUsages(mod, options.mods))
+  // One entry per name and mod; a shipped usage wins over a test one, so a
+  // name that both the hook and its tests use is still checked as shipped.
   const unique = new Map<string, Usage>()
   for (const usage of usages) {
-    unique.set(usage.kind + '|' + usage.mod + '|' + usage.token, usage)
+    const key = usage.kind + '|' + usage.mod + '|' + usage.token
+    const prev = unique.get(key)
+    if (!prev || (prev.scope === 'test' && usage.scope === 'source')) unique.set(key, usage)
   }
   const tokens = [...unique.values()]
 
@@ -508,12 +523,13 @@ function main(): number {
   const testOnly = findings.filter((f) => f.scope === 'test')
   const missing = shipped.filter((f) => f.status === 'missing')
   const suspicious = shipped.filter((f) => f.status === 'dynamic' ||
-                                             f.status === 'substring')
+                                             f.status === 'substring' ||
+                                             f.status === 'unverified')
   const apiFindings = findings.filter((f) => f.kind === 'api')
   const eventFindings = findings.filter((f) => f.kind === 'event')
 
   const sourceFiles = mods.reduce((sum, mod) =>
-    sum + mod.files.filter((f) => !f.split(path.sep).includes('tests')).length, 0)
+    sum + mod.files.filter((f) => !isTestFile(f)).length, 0)
   const shippedApi = apiFindings.filter((f) => f.scope === 'source').length
   const shippedEvents = eventFindings.filter((f) => f.scope === 'source').length
   const version = claudeVersion(options.claude)
@@ -527,7 +543,9 @@ function main(): number {
              ' source files, ' + shippedApi + ' API calls, ' +
              shippedEvents + ' event names (tests excluded)')
   lines.push('binary scan       ' + scanner)
-  lines.push('engine contract   ' + (contract ? contractFile : '(none found)'))
+  lines.push('engine contract   ' + (contract ? contractFile
+    : '(none found; $ members missing from the binary are UNVERIFIED, not ' +
+      'MISSING -- load a mod once so the engine writes .claude-plugin/types/)'))
   lines.push('')
 
   function section(title: string, items: Finding[]) {
