@@ -104,6 +104,16 @@ test('gap between two earlier reads with a line inserted inside the gap: still u
   assert.ok(!/^[+-]\d/m.test(p.text as string), p.text)
 })
 
+test('a line inserted between two adjacent cached lines is a "+" change, not unseen', () => {
+  const all = file(40)
+  const old = seed(all, 1, 40)
+  const now = [...all.slice(0, 20), 'INSERTED LINE', ...all.slice(20)]
+  const p = planRead(old, 1, now, 41, 'f', full(now))
+  assert.equal(p.kind, 'diff')
+  assert.match(p.text as string, /^\+21\tINSERTED LINE$/m)
+  assert.ok(!(p.text as string).includes('@@ 此前未见'), p.text)
+})
+
 test('gap plus a real change in a cached part: the change is a hunk, the gap its own unseen block', () => {
   const all = file(40)
   const old = seed(all, 1, 10)

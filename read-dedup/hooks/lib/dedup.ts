@@ -230,7 +230,8 @@ export function planRead(old: Lines, a: number, nt: string[], total: number, pat
   if (!ops) return { kind: 'full', reason: 'too-large', need: [] }
   // "unseen": added lines before the first / after the last matched line whose (shift-corrected) old number was never cached,
   // i.e. the part of the range that only extends past what was read before, and runs of added lines between two matched
-  // lines when no old line between those two was cached (a gap between two earlier reads). Shown on their own, not counted as change.
+  // lines whose old numbers leave a real gap that holds no cached line (a gap between two earlier reads; lines inserted between
+  // two adjacent cached lines are a change). Shown on their own, not counted as change.
   let fe = -1
   let le = -1
   for (let i = 0; i < ops.length; i++) {
@@ -260,7 +261,7 @@ export function planRead(old: Lines, a: number, nt: string[], total: number, pat
     if (i > prev + 1) {
       const o1 = (ops[prev] as Op).o as number
       const o2 = (ops[i] as Op).o as number
-      let cached = false
+      let cached = o2 - o1 <= 1 // adjacent old lines: nothing was skipped, so the run is an insertion
       for (let k = o1 + 1; k < o2 && !cached; k++) if (old.has(k)) cached = true
       if (!cached) for (let t = prev + 1; t < i; t++) unseen[t] = true
     }
