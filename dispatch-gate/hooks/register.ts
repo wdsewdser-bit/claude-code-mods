@@ -29,6 +29,11 @@ let pendingRemind = false
 
 const messageOf = (problem: unknown): string => (problem instanceof Error ? problem.message : String(problem))
 
+/** The origins that are the person typing (or a follow-up of their own action); a plugin counts only when it re-submits as the person. */
+const PERSON_ORIGINS = new Set(['composer', 'bridge', 'sdk', 'slack-ping', 'auto-continuation'])
+const isPersonOrigin = (origin: { kind: string; asUser?: unknown } | undefined): boolean =>
+  origin !== undefined && (PERSON_ORIGINS.has(origin.kind) || (origin.kind === 'plugin' && origin.asUser === true))
+
 const attempt = async <T>(run: () => Promise<T>, fallback: T): Promise<T> => {
   try {
     return await run()
@@ -74,10 +79,14 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   // A person's own message starts a new request: whatever the model was doing
-  // on its own is over, and the gate's count goes with it.
+  // on its own is over, and the gate's count goes with it. A task notification,
+  // a plugin's nudge, a peer or a scheduled trigger is not the person: the model
+  // is still on its own.
   on('prompt.submit', async ($, e, next) => {
-    resetStreak(state, config)
-    pendingRemind = false
+    if (isPersonOrigin(e.origin as { kind: string; asUser?: unknown })) {
+      resetStreak(state, config)
+      pendingRemind = false
+    }
 
     return next(e)
   }).catch(($, e, next) => next(e))

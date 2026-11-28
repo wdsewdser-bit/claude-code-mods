@@ -18,8 +18,8 @@
 - 第 4 个连续执行请求（`remindAt`）：在 `classic.PostToolBatch` 里注入一次提醒，本段只提醒一次。
 - 第 8 个连续执行请求（`denyAt`）：该请求里的第一个执行类 `tool.call` 被拒一次，本段只拒一次，重试即放行。
 - **只读按半个计**：一个请求里的执行类调用全是只读的，就按 `readOnlyWeight`（默认 0.5）计入连续请求数：8 个纯只读请求才提醒、16 个才拦；提醒/拦截文案里的 N 仍是实际请求数，不是加权值。只读指 `Read/Grep/Glob/BashOutput`，以及 Bash/PowerShell 里每一段命令都是只读命令（如 `git status && git diff`、`cat a | grep b`；写文件的重定向、`$(`、反引号、`xargs`、`sudo`、`rm/mv/cp/tee`、跑测试/构建都不算），或 run_code 代码里没有调用写/执行工具。
-- 用户新消息、`session.start/end`、任何派发都会清零。
-- 只能主会话做的事不计：`claude --version/--print/--doctor`、`--inspect`、`debugpy/gdb/lldb`、`-it`/`--interactive`、`chrome/msedge/playwright` 这类 Bash 或 run_code 输入，以及本来就不在执行类里的浏览器、LSP、AskUserQuestion。
+- 用户本人的新消息（终端、桌面端、远程、SDK、Slack，以及插件以用户身份重投的消息）、`session.start/end`、任何派发都会清零；后台任务通知、插件推送（如 away-autopilot 的提示）、peer、定时触发等来源的 prompt 不算用户本人，不清零。
+- 只能主会话做的事不计：`claude --version/--print/--doctor`（`claude` 须是某段命令的命令词，flag 也在同一段里；路径里带 `claude` 的 `cd …/claude-code-mods && mkdir -p out` 照常计数）、`--inspect`、`debugpy/gdb/lldb`、`-it`/`--interactive`、`chrome/msedge/playwright` 这类 Bash 或 run_code 输入，以及本来就不在执行类里的浏览器、LSP、AskUserQuestion。
 
 **方向二：Claude 子代理派得太密。** 统计主会话调用 `Agent`/`Task` 的次数，滚动 1 小时窗口内超过 `agentPerHour`（默认 3）时，对下一次派发软拦截一次：拒绝理由里要求先按文件集合合并分包；确实不能合并的，重新调用并在 prompt 开头写明为什么不能合并。重试即放行，同一小时内不再拦。派给 AGY / DS / GPT（`mcp__delegate__delegate_*`）不计入这一侧、不设上限，并且也会清零"自己干"的计数。
 

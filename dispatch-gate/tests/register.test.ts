@@ -225,6 +225,22 @@ test("a person's message clears the streak", async ($, on) => {
   expect(w.notices).toHaveLength(2)
 })
 
+test('a task notification or a plugin nudge is not the person: the streak goes on', async ($, on) => {
+  const w = world(on)
+  await boot($)
+  for (let i = 0; i < 3; i += 1) await exec($, w)
+  await $.prompt.submit({ text: '<task-notification>', wait: false, turnId: 'turn-1', origin: { kind: 'task-notification' } } as never)
+  await $.prompt.submit({ text: '[away-autopilot] …', wait: false, origin: { kind: 'plugin', name: 'away-autopilot' } } as never)
+  await exec($, w)
+  expect(w.notices).toHaveLength(1)
+  // a plugin re-submitting the person's own held message is the person
+  await $.prompt.submit({ text: '继续', wait: false, origin: { kind: 'plugin', name: 'ctx-mod', asUser: true } } as never)
+  for (let i = 0; i < 3; i += 1) await exec($, w)
+  expect(w.notices).toHaveLength(1)
+  await exec($, w)
+  expect(w.notices).toHaveLength(2)
+})
+
 // The batch is all Reads, standing in for ordinary requests: keep the old one-per-request count.
 test('a parallel batch counts as one request', { options: { readOnlyWeight: 1 } }, async ($, on) => {
   const w = world(on)
