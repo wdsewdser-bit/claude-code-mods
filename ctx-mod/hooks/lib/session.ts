@@ -782,7 +782,11 @@ const readAt = async (io: Io, path: string): Promise<string | null | undefined> 
   try {
     return await io.read(path)
   } catch (problem) {
-    const isGone = io.exists === undefined ? isMissingError(problem) : !(await io.exists(path).catch(() => true))
+    // An exists that cannot answer leaves it to the read's own error: only "not found" is absent.
+    const isGone =
+      io.exists === undefined
+        ? isMissingError(problem)
+        : !(await io.exists(path).catch(() => !isMissingError(problem)))
 
     return isGone ? null : undefined
   }
@@ -1243,10 +1247,166 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
       backfillTold: state.backfillTold,
     })
 
-  /** Only ever writes what is loaded: saving before the load would erase the file. */
+  /**
+   * Only ever writes what is loaded: saving before the load would erase the file. A
+   * meta.json that failed to read at load is read again first, and not written over
+   * while it still cannot be read.
+   */
   const saveMeta = (): void => {
     if (!loaded) return
-    void queue.push(pathIn('meta.json'), metaJson())
+    const path = pathIn('meta.json')
+    if (!untrusted.has(path)) {
+      void queue.push(path, metaJson())
+
+      return
+    }
+    deferred.add(path)
+    void reclaim(path).then(isTrusted => {
+      if (!isTrusted) return
+      deferred.delete(path)
+      void queue.push(path, metaJson())
+    })
+  }
+
+  /**
+   * This session's own files whose read failed at load though they may be there (a
+   * sharing violation, a file over the read limit): memory holds them as empty, and each
+   * is rewritten whole from memory, so none is written until a later read succeeds and
+   * what it holds is merged back in. `recordShared` keeps the same rule for its table.
+   */
+  const untrusted = new Set<string>()
+  /** Untrusted files whose changes since the load are in memory only: `flush` tries them again. */
+  const deferred = new Set<string>()
+  const reclaiming = new Map<string, Promise<boolean>>()
+  const toldUntrusted = new Set<string>()
+
+  /** meta.json as an object; absent or damaged is null. */
+  const metaRawOf = (text: string | null): Record<string, unknown> | null => {
+    if (text === null) return null
+    try {
+      const parsed: unknown = JSON.parse(text)
+
+      return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * What meta.json says, under what changed in memory since the load: the window, part
+   * and archive came from the files and stay; counters keep the larger; lists are joined;
+   * any other field memory has not moved off its empty value takes the file's.
+   */
+  const mergeMeta = (text: string | null): void => {
+    const raw = metaRawOf(text)
+    const disk = stateFrom(raw)
+    const blank = emptyState()
+    const keepUnlessMoved = <K extends keyof State>(key: K): void => {
+      if (JSON.stringify(state[key]) === JSON.stringify(blank[key])) state[key] = disk[key]
+    }
+    for (const key of ['requestsSinceSwitch', 'lastRequestAt', 'reminded', 'ledgerBase', 'ledgerNudged', 'lastPrefix', 'lastHandoff', 'bookedSnapshotAt'] as const) {
+      keepUnlessMoved(key)
+    }
+    state.seq = Math.max(state.seq, disk.seq)
+    state.ledgerSeq = Math.max(state.ledgerSeq, disk.ledgerSeq)
+    state.switchTimes = [...new Set([...disk.switchTimes, ...state.switchTimes])].sort((left, right) => left - right)
+    state.backfillTold = [...new Set([...disk.backfillTold, ...state.backfillTold])]
+    state.costlyLoads = { ...disk.costlyLoads, ...state.costlyLoads }
+    state.activities = [...disk.activities, ...state.activities]
+    if (state.activities.length > MAX_ACTIVITIES) state.activities.splice(0, state.activities.length - MAX_ACTIVITIES)
+    const written = new Set(state.writes.map(note => pathKey(note.path)))
+    state.writes = [...disk.writes.filter(note => !written.has(pathKey(note.path))), ...state.writes]
+    if (state.writes.length > MAX_WRITES) state.writes.splice(0, state.writes.length - MAX_WRITES)
+    const seen = new Set(state.roster.map(agent => agent.id))
+    state.roster = [...disk.roster.filter(agent => !seen.has(agent.id)), ...state.roster]
+    if (state.roster.length > MAX_ROSTER) state.roster.splice(0, state.roster.length - MAX_ROSTER)
+    if (lineage === null) lineage = lineageFrom(raw?.lineage)
+    canDetectLineage = text === null
+  }
+
+  /** The ledger page on disk, with the entries booked since the load after it; a seq the disk already uses is handed out anew. */
+  const mergeLedger = (text: string | null): void => {
+    const disk = text === null ? [] : parseJsonl<LedgerEntry>(text)
+    const onDisk = new Set(disk.map(entry => entry.seq))
+    for (const entry of disk) state.ledgerSeq = Math.max(state.ledgerSeq, entry.seq)
+    for (const entry of state.page) {
+      if (onDisk.has(entry.seq)) entry.seq = ++state.ledgerSeq
+    }
+    state.page = [...disk, ...state.page]
+  }
+
+  /** Folds a re-read own file back into memory. */
+  const mergeOwn = (path: string, text: string | null): void => {
+    if (path === pathIn('meta.json')) mergeMeta(text)
+    else if (path === pathIn('ledger.jsonl')) mergeLedger(text)
+    else if (path === pathIn(HELD_FILE)) {
+      const disk = heldFrom(text)
+      const ids = new Set(disk.map(item => item.id))
+      held = [...disk, ...held.filter(item => !ids.has(item.id))]
+    } else if (path === pathIn(DECISION_FILE)) {
+      for (const record of parseJsonl<DecisionRevoke>(text ?? '')) {
+        if (Number.isInteger(record.seq) && record.seq > 0 && !revokes.has(record.seq)) revokes.set(record.seq, record)
+      }
+    }
+  }
+
+  /** An own file's whole text as memory holds it, for the retry `flush` makes. */
+  const ownText = (path: string): string | undefined => {
+    if (path === pathIn('meta.json')) return metaJson()
+    if (path === pathIn('ledger.jsonl')) return toJsonl(state.page)
+    if (path === pathIn(HELD_FILE)) return heldJson()
+    if (path === pathIn(DECISION_FILE)) return toJsonl([...revokes.values()].sort((left, right) => left.seq - right.seq))
+
+    return undefined
+  }
+
+  /**
+   * Whether an own file may be written: always, unless its read failed at load. Then it
+   * is read again, and once that succeeds its content is merged into memory and it is
+   * trusted from then on. A read that still fails is reported once and the file is left
+   * as it is.
+   */
+  const reclaim = (path: string): Promise<boolean> => {
+    if (!untrusted.has(path)) return Promise.resolve(true)
+    const running = reclaiming.get(path)
+    if (running !== undefined) return running
+    const attempt = (async (): Promise<boolean> => {
+      const text = await readAt(io, path)
+      if (text === undefined) {
+        if (!toldUntrusted.has(path)) {
+          toldUntrusted.add(path)
+          try {
+            io.onWriteError?.(path, new Error('the file could not be read at load: left as it is, changes stay in memory'))
+          } catch {
+            // A reporter that throws must not change how the write is refused.
+          }
+        }
+
+        return false
+      }
+      if (untrusted.has(path)) {
+        try {
+          mergeOwn(path, text)
+        } catch {
+          // Never thrown at a writer: the file simply stays untrusted.
+          return false
+        }
+        untrusted.delete(path)
+      }
+
+      return true
+    })().finally(() => reclaiming.delete(path))
+    reclaiming.set(path, attempt)
+
+    return attempt
+  }
+
+  /** Writes an own file unless it cannot be trusted yet; then the change stays in memory and `flush` tries again. */
+  const pushOwn = (path: string, text: string): Promise<boolean> => {
+    if (!untrusted.has(path)) return queue.push(path, text)
+    deferred.add(path)
+
+    return Promise.resolve(false)
   }
 
   /**
@@ -1299,20 +1459,22 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     return entries
   }
 
+  /** An own file at load: absent is null; one that failed to read is empty for now, and marked untrusted. */
+  const readOwn = async (name: string): Promise<string | null> => {
+    const text = await readAt(io, pathIn(name))
+    if (text !== undefined) return text
+    untrusted.add(pathIn(name))
+
+    return null
+  }
+
   const load = async (): Promise<void> => {
-    const text = await readText(pathIn('meta.json'))
-    let raw: Record<string, unknown> | null = null
-    if (text !== null) {
-      try {
-        const parsed: unknown = JSON.parse(text)
-        raw = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : null
-      } catch {
-        raw = null
-      }
-    }
+    const text = await readOwn('meta.json')
+    const raw = metaRawOf(text)
     Object.assign(state, stateFrom(raw))
     lineage = lineageFrom(raw?.lineage)
-    canDetectLineage = text === null
+    // Only a meta.json that is truly absent opens the lineage question: one that failed to read may hold the link.
+    canDetectLineage = text === null && !untrusted.has(pathIn('meta.json'))
 
     // meta.json is written after the files it describes and can be lost, stale
     // or damaged, so the files have the last word on everything they can tell:
@@ -1343,7 +1505,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     }
     state.seq = Math.max(state.seq, top)
 
-    const ledgerText = await readText(pathIn('ledger.jsonl'))
+    const ledgerText = await readOwn('ledger.jsonl')
     state.page = ledgerText === null ? [] : parseJsonl<LedgerEntry>(ledgerText)
     for (const entry of state.page) state.ledgerSeq = Math.max(state.ledgerSeq, entry.seq)
     for (let page = state.archive.length + 1; ; page += 1) {
@@ -1358,9 +1520,9 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
       sharedCostly = loaded.table
       ownCostly = loaded.own
     }
-    held = heldFrom(await readText(pathIn(HELD_FILE)))
+    held = heldFrom(await readOwn(HELD_FILE))
     revokes.clear()
-    for (const record of parseJsonl<DecisionRevoke>((await readText(pathIn(DECISION_FILE))) ?? '')) {
+    for (const record of parseJsonl<DecisionRevoke>((await readOwn(DECISION_FILE)) ?? '')) {
       if (Number.isInteger(record.seq) && record.seq > 0) revokes.set(record.seq, record)
     }
   }
@@ -2024,6 +2186,8 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
 
   const ledgerAppend = async (input: unknown, env: Env): Promise<ToolResult> => {
     await ensureLoaded()
+    // A page that failed to read at load is read again first, so the check and the seq see the whole of it.
+    await reclaim(pathIn('ledger.jsonl'))
     if (typeof input !== 'object' || input === null || Array.isArray(input)) {
       return errorOf('ledger_append 的输入必须是一个对象，至少包含 task_id、title、status、text 四个字段。')
     }
@@ -2103,7 +2267,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     // The entry resets the ledger clock: the next nudge measures from this fill.
     state.ledgerBase = env.tokens ?? null
     state.ledgerNudged = false
-    const ledgerWrite = queue.push(pathIn('ledger.jsonl'), toJsonl(state.page))
+    const ledgerWrite = pushOwn(pathIn('ledger.jsonl'), toJsonl(state.page))
     saveMeta()
     const isWritten = await ledgerWrite
 
@@ -2168,13 +2332,18 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
    */
   const doMergeBackfill = async (): Promise<BackfillMerge> => {
     await ensureLoaded()
+    // A ledger that cannot be read yet could not keep what is booked: the pending file waits for a later merge.
+    if (!(await reclaim(pathIn('ledger.jsonl')))) return { added: [], dropped: [] }
     const path = pathIn(PENDING_FILE)
     const text = await readText(path)
     // A host without delete leaves an empty file behind: that is "nothing pending", not a fault.
     if (text === null || text.trim() === '') return { added: [], dropped: [] }
     // Claimed before it is read: a second merge must not find the same records again.
-    if (io.remove === undefined) await queue.push(path, '')
-    else await io.remove(path).catch(() => undefined)
+    if (io.remove === undefined) {
+      // A failed claim must not come back from flush: by then the note-taker may have left a
+      // newer round here. The next merge claims again, and the seen check below dedupes.
+      if (!(await queue.push(path, ''))) failedWrites.delete(path)
+    } else await io.remove(path).catch(() => undefined)
     let raw: unknown
     try {
       raw = JSON.parse(text)
@@ -2376,6 +2545,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
    */
   const decisionRevoke = async (input: unknown): Promise<ToolResult> => {
     await ensureLoaded()
+    await reclaim(pathIn(DECISION_FILE))
     const raw =
       typeof input === 'object' && input !== null && !Array.isArray(input)
         ? (input as Record<string, unknown>)
@@ -2402,7 +2572,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
       ...(by === undefined ? {} : { by }),
       ...(reason === undefined ? {} : { reason }),
     })
-    const isWritten = await queue.push(
+    const isWritten = await pushOwn(
       pathIn(DECISION_FILE),
       toJsonl([...revokes.values()].sort((left, right) => left.seq - right.seq)),
     )
@@ -3252,7 +3422,8 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     const protectedIds = new Set(
       state.page.filter(entry => requestSeqs.has(entry.request_ref)).map(entry => entry.task_id),
     )
-    const { moved } = turnPage(state.page, protectedIds, config)
+    // A page that cannot be read yet is not turned: rewriting ledger.jsonl would erase what it holds.
+    const { moved } = (await reclaim(pathIn('ledger.jsonl'))) ? turnPage(state.page, protectedIds, config) : { moved: [] as LedgerEntry[] }
     if (moved.length > 0) {
       const page = state.archive.length + 1
       const archivePath = pathIn(archiveName(page))
@@ -3299,6 +3470,13 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
 
   const flush = async (): Promise<void> => {
     await ensureLoaded()
+    // Own files that failed to read at load are read once more; what memory changed since goes out merged.
+    for (const path of [...untrusted]) {
+      if (!(await reclaim(path)) || !deferred.has(path)) continue
+      deferred.delete(path)
+      const text = ownText(path)
+      if (text !== undefined) void queue.push(path, text)
+    }
     await queue.idle()
     if (failedWrites.size === 0) return
     // Only with the queue empty: a queued newer text for the same path would be overwritten by the old one.
@@ -3315,6 +3493,8 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     from?: string,
   ): Promise<number | null> => {
     await ensureLoaded()
+    // A held.json that cannot be read yet is not written over: the message goes in as usual.
+    if (!(await reclaim(pathIn(HELD_FILE)))) return null
     const id = held.reduce((top, item) => Math.max(top, item.id), 0) + 1
     held = [
       ...held,
@@ -3350,11 +3530,12 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     if (!held.some(item => item.id === id)) return
     held = held.filter(item => item.id !== id)
     // A failed write is left to flush's retry; the item is delivered either way.
-    await queue.push(pathIn(HELD_FILE), heldJson())
+    await pushOwn(pathIn(HELD_FILE), heldJson())
   }
 
+  // An own file that still cannot be read counts too: memory holds it only in part.
   const unsaved = (): string[] =>
-    [...failedWrites.keys()]
+    [...new Set([...failedWrites.keys(), ...untrusted])]
       .filter(path => path.startsWith(`${root}/`))
       .map(path => path.slice(root.length + 1))
       .sort()

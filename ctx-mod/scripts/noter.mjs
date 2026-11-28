@@ -9,10 +9,13 @@
 //
 // Test seam: CTX_MOD_NOTER_CMD holds a JSON argv prefix in place of `claude` (for
 // example ["node","C:/tmp/fake.mjs"]), so no test ever calls the model for real.
+// CTX_MOD_NOTER_TIMEOUT_MS shortens the per-call timeout, so a test can see a hung
+// call killed without waiting nine minutes.
 
 import * as fs from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -62,7 +65,11 @@ const BATCH_CHARS = 40_000
 /** How many calls one run makes unless told otherwise. */
 const DEFAULT_MAX_BATCHES = 4
 /** A run's own ceiling: a model call that hangs must not hold the lock for long. */
-const TIMEOUT_MS = 9 * 60 * 1000
+const TIMEOUT_MS = (() => {
+  const raw = Number(process.env['CTX_MOD_NOTER_TIMEOUT_MS'])
+
+  return Number.isInteger(raw) && raw > 0 ? raw : 9 * 60 * 1000
+})()
 /** Above this many measured tokens a call is close enough to the 100k line to shrink the next one. */
 const OVER_TOKENS = 90_000
 /** At or under this many measured tokens the batches have room to grow again. */
@@ -155,23 +162,64 @@ const readRows = async (dir) => {
   return [...bySeq.values()].sort((left, right) => left.seq - right.seq)
 }
 
-/** Takes the lock, or says that another run holds it. A lock past its life is taken over. */
-const acquire = async (dir) => {
-  const file = path.join(dir, LOCK)
-  try {
-    const stat = await fs.stat(file)
-    if (Date.now() - stat.mtimeMs < LOCK_STALE_MS) return false
-    await fs.unlink(file).catch(() => undefined)
-  } catch {
-    // No lock: take one.
-  }
-  await fs.writeFile(file, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8')
+/** This run's mark in the lock: a pid can be reused, a random token is not. */
+const LOCK_TOKEN = `${process.pid}-${randomUUID()}`
 
-  return true
+/** Whether the lock on disk is still this run's own. */
+const ownsLock = async (dir) => {
+  const text = await readText(path.join(dir, LOCK))
+  if (text === null) return false
+  try {
+    return JSON.parse(text)?.token === LOCK_TOKEN
+  } catch {
+    return false
+  }
 }
 
+/**
+ * Takes the lock, or says that another run holds it. The lock is created exclusively, so
+ * two runs that start together cannot both take it; a lock past its life is taken over,
+ * and if another run takes it over first, this one stands down.
+ */
+const acquire = async (dir) => {
+  const file = path.join(dir, LOCK)
+  const body = JSON.stringify({ pid: process.pid, token: LOCK_TOKEN, at: Date.now() })
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await fs.writeFile(file, body, { encoding: 'utf8', flag: 'wx' })
+
+      return true
+    } catch (problem) {
+      if (problem?.code !== 'EEXIST') throw problem
+    }
+    let stat
+    try {
+      stat = await fs.stat(file)
+    } catch {
+      // Gone since: try once more.
+      continue
+    }
+    if (Date.now() - stat.mtimeMs < LOCK_STALE_MS) return false
+    await fs.unlink(file).catch(() => undefined)
+  }
+
+  return false
+}
+
+/**
+ * Called before each model call: keeps a live run's lock fresh, since a run of several
+ * calls can last longer than LOCK_STALE_MS. A lock that is no longer this run's means
+ * another run took it over, and this one stops rather than pay for the same batches twice.
+ */
+const heartbeat = async (dir) => {
+  if (!(await ownsLock(dir))) throw new Error('noter.lock 已不属于本轮，停下以免重复调用模型')
+  const now = new Date()
+  await fs.utimes(path.join(dir, LOCK), now, now).catch(() => undefined)
+}
+
+/** Removes the lock only while it is still this run's: one another run took over stays. */
 const release = async (dir) => {
-  await fs.unlink(path.join(dir, LOCK)).catch(() => undefined)
+  if (await ownsLock(dir)) await fs.unlink(path.join(dir, LOCK)).catch(() => undefined)
 }
 
 const writeCursor = async (dir, cursorSeq, budgetScale) => {
@@ -234,6 +282,23 @@ const spawnPlan = argv => {
   }
 }
 
+/**
+ * Ends a child and what it started. On Windows child.kill() ends only the cmd.exe wrapper
+ * a .cmd shim runs under: claude.exe would go on running (and billing) and keep the pipes
+ * open, so the whole tree is ended with taskkill, and child.kill() is the fallback.
+ */
+const killTree = child => {
+  if (process.platform === 'win32' && child.pid !== undefined) {
+    const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    if (result.error === undefined && result.status === 0) return
+  }
+  try {
+    child.kill()
+  } catch {
+    // Already gone.
+  }
+}
+
 /** Runs one command to the end; the child's environment has this mod turned off. */
 const runChild = (argv, input) =>
   new Promise((resolve, reject) => {
@@ -257,7 +322,9 @@ const runChild = (argv, input) =>
     let stdout = ''
     let stderr = ''
     const timer = setTimeout(() => {
-      child.kill()
+      killTree(child)
+      // Whatever still holds the pipes must not keep this process alive.
+      for (const stream of [child.stdin, child.stdout, child.stderr]) stream?.destroy()
       reject(new Error(`模型命令超过 ${TIMEOUT_MS}ms 没有返回`))
     }, TIMEOUT_MS)
     child.stdout.on('data', chunk => {
@@ -374,6 +441,7 @@ const run = async (dir, maxBatches) => {
       const input = await fs.readFile(inputFile, 'utf8')
       const started = Date.now()
       const estimated = estimateTokens(NOTER_SYSTEM + batch.input)
+      await heartbeat(dir)
       const answer = await askModel(systemFile, input)
       const measured = answer.measured
       // The measurement is acted on before the answer is: the call is paid for whether or
@@ -408,7 +476,7 @@ const run = async (dir, maxBatches) => {
     // Its failure is logged, never thrown: the notes already written must stand.
     if (backfillOn()) {
       const was = scale
-      scale = (await runBackfill(dir, { scale })).scale
+      scale = (await runBackfill(dir, { scale, beforeCall: () => heartbeat(dir) })).scale
       if (scale !== was) await writeCursor(dir, cursor, scale)
     }
   } finally {
@@ -475,14 +543,16 @@ const runBackfill = async (dir, options) => {
   const before = ledgerBefore(await readLedger(dir), round)
   const fit = fitBackfillInput(round, taskLinesOf(before))
   if (fit === undefined) {
-    await appendLog(dir, `补记跳过：#${round.seq} 的输入压到最短仍超出预算`)
-    if (!dryRun) {
-      const state = stateOf(await readText(path.join(dir, STATE_FILE)))
-      await writeAtomic(path.join(dir, STATE_FILE), stateText(noteAttempt(state, round.seq, 'failed'))).catch(() => undefined)
-    }
+    const reason = `#${round.seq} 的输入压到最短仍超出预算`
+    // A preview writes nothing, the log included, and says why instead.
+    if (dryRun) return { scale: scaleIn, skipped: reason }
+    await appendLog(dir, `补记跳过：${reason}`)
+    const state = stateOf(await readText(path.join(dir, STATE_FILE)))
+    await writeAtomic(path.join(dir, STATE_FILE), stateText(noteAttempt(state, round.seq, 'failed'))).catch(() => undefined)
 
     return { scale: scaleIn }
   }
+  await options.beforeCall?.()
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'ctx-mod-backfill-'))
   let scale = scaleIn
   try {
