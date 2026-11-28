@@ -38,11 +38,23 @@ test('parse: CRLF trailing newline and blank lines keep the line count', () => {
   assert.equal(p.total, 3)
 })
 
-test('parse: numbered gutter (N<TAB>) is stripped from CRLF content', () => {
+test('parse: a leading N<TAB> column is file content and is kept (CRLF)', () => {
   const r = { type: 'text', file: { filePath: 'C:\\p\\f.txt', content: '1\ta\r\n2\tb\r\n', numLines: 2, startLine: 1, totalLines: 2 } }
   const p = D.parseReadResult(r)
   assert.ok(p)
-  assert.deepEqual(p.lines, ['a', 'b'])
+  assert.deepEqual(p.lines, ['1\ta', '2\tb'])
+})
+
+test('TSV with a row-number column: the diff shows the real line, id column included', async () => {
+  const store = H.createStore()
+  const before = fileLines(30, i => i + '\tcustomer-' + (i - 1) + '\tsome address line ' + (i - 1) + '\t' + (i - 1) * 10)
+  await doRead(store, parsed(before, 1, 30), 'r1')
+  const after = before.slice()
+  after[5] = '6\tcustomer-5\tCHANGED\t50'
+  const d = await doRead(store, parsed(after, 1, 30), 'r2')
+  assert.ok(d.content)
+  assert.match(d.content, /^\+6\t6\tcustomer-5\tCHANGED\t50$/m)
+  assert.match(d.content, /^-6\t6\tcustomer-5\tsome address line 5\t50$/m)
 })
 
 test('stripGutter preserves CRLF line endings', () => {

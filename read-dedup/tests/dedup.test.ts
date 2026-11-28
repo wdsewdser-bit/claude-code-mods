@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { commit, planRead } from '../hooks/lib/dedup.ts'
+import { align, commit, planRead } from '../hooks/lib/dedup.ts'
 import type { Lines } from '../hooks/lib/dedup.ts'
 
 const file = (n: number, f: (i: number) => string = i => `row ${i} gamma`) => Array.from({ length: n }, (_, i) => f(i + 1))
@@ -78,6 +78,45 @@ test('disjoint range -> full', () => {
   const old = seed(all, 1, 50)
   const nt = slice(all, 120, 170)
   assert.equal(planRead(old, 120, nt, 200, 'f', full(nt)).kind, 'full')
+})
+
+test('gap between two earlier reads (1-10, 20-30) then 1-30, file unchanged: the gap is unseen, not "+"', () => {
+  const all = file(40)
+  const old = seed(all, 1, 10)
+  commit(old, 20, slice(all, 20, 30), 'r2', align(old, 20, slice(all, 20, 30), 40), 'all') // as a second, disjoint Read records it
+  const nt = slice(all, 1, 30)
+  const p = planRead(old, 1, nt, 40, 'f', full(nt))
+  assert.equal(p.kind, 'diff')
+  assert.match(p.text as string, /此前未见 第 11.19 行/)
+  assert.ok(!/^[+-]\d/m.test(p.text as string), p.text)
+  assert.deepEqual([...(p.displayed as Set<number>)].sort((x, y) => x - y), Array.from({ length: 9 }, (_, i) => i + 11))
+})
+
+test('gap between two earlier reads with a line inserted inside the gap: still unseen, not "+"', () => {
+  const all = file(40)
+  const old = seed(all, 1, 10)
+  commit(old, 20, slice(all, 20, 30), 'r2', align(old, 20, slice(all, 20, 30), 40), 'all') // as a second, disjoint Read records it
+  const now = [...all.slice(0, 14), 'inserted line', ...all.slice(14)]
+  const nt = slice(now, 1, 31)
+  const p = planRead(old, 1, nt, 41, 'f', full(nt))
+  assert.equal(p.kind, 'diff')
+  assert.match(p.text as string, /此前未见 第 11.20 行/)
+  assert.ok(!/^[+-]\d/m.test(p.text as string), p.text)
+})
+
+test('gap plus a real change in a cached part: the change is a hunk, the gap its own unseen block', () => {
+  const all = file(40)
+  const old = seed(all, 1, 10)
+  commit(old, 20, slice(all, 20, 30), 'r2', align(old, 20, slice(all, 20, 30), 40), 'all') // as a second, disjoint Read records it
+  const now = all.slice()
+  now[4] = 'CHANGED 5'
+  const nt = slice(now, 1, 30)
+  const p = planRead(old, 1, nt, 40, 'f', full(nt))
+  assert.equal(p.kind, 'diff')
+  assert.match(p.text as string, /^-5\trow 5 gamma$/m)
+  assert.match(p.text as string, /^\+5\tCHANGED 5$/m)
+  assert.match(p.text as string, /此前未见 第 11.19 行/)
+  assert.ok(!/^\+1[1-9]\t/m.test(p.text as string), p.text)
 })
 
 test('commit after overlap marks unseen lines as this read', () => {

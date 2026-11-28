@@ -76,7 +76,8 @@ export function resolvePath(cwd: unknown, p: unknown): string | undefined {
 
 /**
  * Reads the plain-text Read record: `{ type: 'text', file: { filePath, content, numLines, startLine, totalLines } }`.
- * `content` is the raw text; a `N<TAB|→>text` numbered form is stripped too. Anything that does not add up -> undefined.
+ * `content` is the raw text, kept as is: a leading `N<TAB>` column may be real file content (a TSV id column, saved `cat -n` output).
+ * Anything that does not add up -> undefined.
  */
 export function parseReadResult(res: unknown): Parsed | undefined {
   if (typeof res !== 'object' || res === null) return undefined
@@ -91,11 +92,6 @@ export function parseReadResult(res: unknown): Parsed | undefined {
   let lines = f.content.split('\n').map(l => (l.endsWith('\r') ? l.slice(0, -1) : l))
   if (lines.length === numLines + 1 && lines[lines.length - 1] === '') lines = lines.slice(0, -1)
   if (lines.length !== numLines) return undefined
-  // Defensive: content already carrying "N<TAB>text" / "N→text" for consecutive N from startLine.
-  const numbered = lines.map(l => /^\s*(\d+)[\t→](.*)$/s.exec(l))
-  if (numbered.every((m, i) => m !== null && Number(m[1]) === start + i)) {
-    lines = numbered.map(m => (m as RegExpExecArray)[2] as string)
-  }
   const total = typeof f.totalLines === 'number' && f.totalLines >= 1 ? f.totalLines : start + numLines - 1
   return { filePath: f.filePath, start, lines, total }
 }
@@ -233,7 +229,8 @@ export function planRead(old: Lines, a: number, nt: string[], total: number, pat
   const ops = align(old, a, nt, total)
   if (!ops) return { kind: 'full', reason: 'too-large', need: [] }
   // "unseen": added lines before the first / after the last matched line whose (shift-corrected) old number was never cached,
-  // i.e. the part of the range that only extends past what was read before. Shown on its own, not counted as change.
+  // i.e. the part of the range that only extends past what was read before, and runs of added lines between two matched
+  // lines when no old line between those two was cached (a gap between two earlier reads). Shown on their own, not counted as change.
   let fe = -1
   let le = -1
   for (let i = 0; i < ops.length; i++) {
@@ -257,6 +254,17 @@ export function planRead(old: Lines, a: number, nt: string[], total: number, pat
     if (op.k === 'del') continue
     if (old.has((op.n as number) + (lastEq.o as number) - (lastEq.n as number))) break
     unseen[i] = true
+  }
+  for (let i = fe + 1, prev = fe; i <= le; i++) {
+    if ((ops[i] as Op).k !== 'eq') continue
+    if (i > prev + 1) {
+      const o1 = (ops[prev] as Op).o as number
+      const o2 = (ops[i] as Op).o as number
+      let cached = false
+      for (let k = o1 + 1; k < o2 && !cached; k++) if (old.has(k)) cached = true
+      if (!cached) for (let t = prev + 1; t < i; t++) unseen[t] = true
+    }
+    prev = i
   }
   let adds = 0
   let dels = 0

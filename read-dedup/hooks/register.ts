@@ -89,14 +89,22 @@ export const register: Register = on => {
   // shares the Read cache: an unchanged same-range hit gets the same stub a Read would get, everything else
   // runs as usual and is only recorded. Any part the parser does not fully understand -> run as usual.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const args = e as { command?: unknown; run_in_background?: unknown }
+    // $.session.cwd() is the session's directory; a subagent may run elsewhere, so its relative paths are not ours.
+    // A shell `cd` in the main session moves it, so the base for the command's relative paths is read before it runs.
+    const candidate = e.agentId === undefined && args.run_in_background !== true && typeof args.command === 'string' && /^\s*(?:cd|cat|sed|head)(?:\s|$)/.test(args.command)
+    let cwd0: string | undefined
+    if (candidate) {
+      try {
+        cwd0 = await $.session.cwd()
+      } catch {
+        cwd0 = undefined
+      }
+    }
     const r = await next(e)
     try {
       if (r.deny !== undefined || r.isError === true) return r
-      const args = e as { command?: unknown; run_in_background?: unknown }
-      if (args.run_in_background === true || typeof args.command !== 'string') return r
-      // $.session.cwd() is the session's directory; a subagent may run elsewhere, so its relative paths are not ours.
-      if (e.agentId !== undefined) return r
-      if (!/^\s*(?:cd|cat|sed|head)(?:\s|$)/.test(args.command)) return r
+      if (!candidate || typeof args.command !== 'string') return r
       const res = r.result as Record<string, unknown> | null
       if (res === null || typeof res !== 'object') return r
       const stderr = res['stderr']
@@ -110,7 +118,7 @@ export const register: Register = on => {
       if (res['staleReadFileStateHint'] !== undefined) return r
       if (Array.isArray(res['structuredContent']) && res['structuredContent'].length > 0) return r
 
-      const cmd = parseBashRead(args.command, await $.session.cwd())
+      const cmd = parseBashRead(args.command, cwd0)
       if (cmd === undefined) return r
       const parsed = parseBashOutput(cmd, res['stdout'])
       if (parsed === undefined) return r
