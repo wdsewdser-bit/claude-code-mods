@@ -62,6 +62,16 @@ test('a Claude probe is claude as the command word, with the flag in the same se
     'CLAUDE_X=1 claude -p hi',
     'npx claude --version',
     '& "C:\\tools\\claude.exe" --version',
+    'claude --model "opus" -p x',
+    "claude --model 'opus' -p x",
+    'claude "summarize" --print',
+    '"C:\\Program Files\\nodejs\\claude.cmd" --version',
+    '& "C:\\Program Files\\nodejs\\claude.cmd" -p "hi"',
+    'timeout 60 claude -p x',
+    'sudo claude --doctor',
+    'env FOO=1 claude -p x',
+    'nohup claude -p x',
+    'cmd /c claude --version',
   ]
   for (const command of probes) expect(classify([u('Bash', { command })])).toBe('other')
   expect(classify([u('mcp__ptc-run__run_code', { code: "await tools.bash({ command: 'claude -p x' })" })])).toBe('other')
@@ -72,6 +82,12 @@ test('a Claude probe is claude as the command word, with the flag in the same se
     'mkdir -p ~/.claude/x',
     'node --test claude.test.mjs -p',
     'claude plugin test foo',
+    'git log -p',
+    'cd "C:/repo/claude-code-mods" && mkdir -p out',
+    'cd "C:/x/claude" && mkdir -p out',
+    'timeout 60 claude plugin test foo',
+    'sudo mkdir -p /opt/claude',
+    'cmd /c "cd C:\\Program Files\\claude-code-mods && tsc -p x"',
   ]
   for (const command of work) expect(classify([u('Bash', { command })])).toBe('exec')
 })
