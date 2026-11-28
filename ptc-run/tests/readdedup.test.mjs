@@ -250,3 +250,30 @@ test('a returned read result is deduped too, not only console.log', { timeoutMs:
   assert.match(b.out, /^\[read-dedup\] big\.txt 第 1–60 行/, 'the second return is the note: ' + b.out.slice(0, 120))
 })
 
+// A bigger file for the truncation and gap cases: 600 lines, about 28 KB, well over the default 8000-char output cap.
+const HUGE = Array.from({ length: 600 }, (_, i) => 'row ' + String(i + 1).padStart(3, '0') + ' lorem ipsum dolor sit amet consectetur').join(NL) + NL
+fs.writeFileSync(path.join(cwd, 'huge.txt'), HUGE)
+
+test('lines the truncation dropped are not remembered as shown', { timeoutMs: 60000 }, async () => {
+  const scope = 'dd-trunc-' + process.pid
+  const a = await run('console.log(tools.read({ path: "huge.txt" }))', { scope })
+  assert.match(a.out, /…\[省略输出第 /, 'the first print was cut: ' + a.out.slice(-300))
+  assert.ok(!a.out.includes('row 251 '), 'row 251 fell into the dropped middle')
+  // the dropped middle comes back as text, not as an "already shown" note
+  const b = await run('console.log(tools.read({ path: "huge.txt", offset: 250, limit: 20 }))', { scope })
+  assert.ok(!b.out.includes(HINT), 'never shown, so never deduped: ' + b.out.slice(0, 200))
+  assert.match(b.out, /^row 251 lorem/)
+  // the head the model did see still dedups (only the dropped lines are forgotten)
+  const c = await run('console.log(tools.read({ path: "huge.txt", offset: 0, limit: 20 }))', { scope })
+  assert.match(c.out, /^\[read-dedup\] huge\.txt 第 1–20 行/, 'the head was shown: ' + c.out.slice(0, 160))
+})
+
+test('a never-read gap between two earlier reads is "unseen", not a change', { timeoutMs: 60000 }, async () => {
+  const scope = 'dd-gap-' + process.pid
+  await run('console.log(tools.read({ path: "huge.txt", offset: 0, limit: 100 }))', { scope })
+  await run('console.log(tools.read({ path: "huge.txt", offset: 120, limit: 100 }))', { scope })
+  const c = await run('console.log(tools.read({ path: "huge.txt", offset: 0, limit: 220 }))', { scope })
+  assert.match(c.out, /^\[read-dedup\] huge\.txt 第 1–220 行/, 'a diff against the record: ' + c.out.slice(0, 160))
+  assert.match(c.out, /@@ 此前未见 第 101–120 行（原文） @@/, 'the gap is shown as never seen: ' + c.out.slice(0, 600))
+  assert.ok(!/^\+\d+\t/m.test(c.out), 'the file did not change, so nothing is marked "+": ' + c.out.slice(0, 600))
+})

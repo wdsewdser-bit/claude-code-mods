@@ -79,6 +79,48 @@ test('tools.sh merges stderr into the same tail, and short output is not marked'
   assert.equal(result.text, 'out' + NL + 'bad')
 })
 
+test('tools.sh works in DSH mode too (it never goes through the async dsh.bash)', { timeoutMs: 60000 }, async () => {
+  const { result, exit, err } = await run([
+    'const r = tools.sh("echo hello")',
+    'await new Promise(r => setTimeout(r, 50))',
+    'console.log("@@ " + JSON.stringify(r))',
+  ].join(NL), { dsh: true })
+  assert.ok(result, 'program output (exit ' + exit + ')' + (err ? ': ' + err.slice(0, 300) : ''))
+  assert.deepEqual(result, { code: 0, text: 'hello' })
+})
+
+test('a job state file that exists but does not parse yet is "not done", never a SyntaxError', { timeoutMs: 60000 }, async () => {
+  const scope = 'lib-st-' + process.pid
+  const bg = path.join(os.tmpdir(), 'cc-ptc', scope, 'bg')
+  fs.mkdirSync(bg, { recursive: true })
+  const id = 'bhalfwritten' + process.pid
+  fs.writeFileSync(path.join(bg, id + '.json'), JSON.stringify({ id, kind: 'bash', label: 'x', startedAt: Date.now() }))
+  fs.writeFileSync(path.join(bg, id + '.out'), 'partial')
+  fs.writeFileSync(path.join(bg, id + '.st'), '') // created, not written yet
+  const { result, err } = await run([
+    'const r = tools.job({ id: "' + id + '" })',
+    'console.log("@@ " + JSON.stringify({ done: r.done, code: r.code, stdout: r.stdout }))',
+  ].join(NL), { scope })
+  assert.ok(result, 'program output' + (err ? ': ' + err.slice(0, 300) : ''))
+  assert.deepEqual(result, { done: false, code: null, stdout: 'partial' })
+  fs.rmSync(path.join(os.tmpdir(), 'cc-ptc', scope), { recursive: true, force: true })
+})
+
+test('a foreground command leaves a complete state file and no temp file behind', { timeoutMs: 60000 }, async () => {
+  const scope = 'lib-fg-' + process.pid
+  const { result, err } = await run([
+    'const r = tools.bash({ command: "echo once >> once.log; echo done" })',
+    'console.log("@@ " + JSON.stringify({ code: r.code, stdout: r.stdout.trim() }))',
+  ].join(NL), { scope })
+  assert.ok(result, 'program output' + (err ? ': ' + err.slice(0, 300) : ''))
+  assert.deepEqual(result, { code: 0, stdout: 'done' })
+  assert.equal(fs.readFileSync(path.join(cwd, 'once.log'), 'utf8').replace(/\r/g, ''), 'once' + NL, 'ran exactly once')
+  const bg = path.join(os.tmpdir(), 'cc-ptc', scope, 'bg')
+  assert.deepEqual(fs.readdirSync(bg), [], 'a finished foreground job is dropped, its .st.tmp included')
+  fs.rmSync(path.join(os.tmpdir(), 'cc-ptc', scope), { recursive: true, force: true })
+  fs.rmSync(path.join(cwd, 'once.log'), { force: true })
+})
+
 test('tools.peek numbers the matches with the file\'s real line numbers', { timeoutMs: 60000 }, async () => {
   const file = path.join(cwd, 'peek.txt')
   fs.writeFileSync(file, ['one', 'two', 'needle A', 'four', 'five', 'six', 'needle B', 'eight'].join(NL) + NL)

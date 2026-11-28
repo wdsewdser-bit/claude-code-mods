@@ -10,6 +10,7 @@
 //   PTC_MCP_SCOPE      scope / session id for refs, kv and the session lib (default: 'mcp')
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -58,6 +59,32 @@ const TOOL = {
   },
 }
 
+// 被杀掉的 runner 留下的流式日志和写操作日志（<tmp>/cc-ptc/<scope>/run-<logName>.log 和 .log.ops），读完即删。
+// 目录名按 runner 自己的规则算（它还会把开头的点换成 _），否则会去错目录。ops 为 undefined 表示写操作日志读不到。
+const PARTIAL_HEAD = 4000
+const PARTIAL_TAIL = 4000
+const partialOf = logName => {
+  const sc = String(scope).replace(/[^A-Za-z0-9_.-]/g, '_').replace(/^\.+/, '_').slice(0, 80) || 'default'
+  const base = path.join(os.tmpdir(), 'cc-ptc', sc, 'run-' + String(logName).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) + '.log')
+  let log = ''
+  let opsRaw
+  try { log = fs.readFileSync(base, 'utf8') } catch {}
+  try { opsRaw = fs.readFileSync(base + '.ops', 'utf8') } catch {}
+  for (const f of [base, base + '.ops']) { try { fs.unlinkSync(f) } catch {} }
+  const clip = s => (s.length <= PARTIAL_HEAD + PARTIAL_TAIL ? s : s.slice(0, PARTIAL_HEAD) + '…[省略 ' + (s.length - PARTIAL_HEAD - PARTIAL_TAIL) + ' 字]…' + s.slice(-PARTIAL_TAIL))
+  let ops
+  if (opsRaw !== undefined) {
+    const seen = new Map()
+    for (const l of opsRaw.split('\n')) {
+      if (!l) continue
+      try { const o = JSON.parse(l); const k = o.op + '\u0000' + o.path; seen.set(k, (seen.get(k) || 0) + 1) } catch {}
+    }
+    const rows = [...seen].map(([k, n]) => { const i = k.indexOf('\u0000'); return '- ' + k.slice(0, i) + ' ' + k.slice(i + 1) + (n > 1 ? ' ×' + n : '') })
+    ops = rows.length ? '本程序已生效的写操作：\n' + rows.slice(0, 50).join('\n') + (rows.length > 50 ? '\n- …等 ' + rows.length + ' 项' : '') : '本程序已生效的写操作：无'
+  }
+  return { out: clip(log), ops }
+}
+
 const runCode = input =>
   new Promise(resolve => {
     const timeoutMs = Math.min(Math.max(Math.trunc(Number(input.timeoutMs) || 300000), 1000), 600000)
@@ -85,23 +112,35 @@ const runCode = input =>
     let out = ''
     let err = ''
     let done = false
+    let killed = false
+    let grace
     const child = spawn(process.execPath, ['-e', BOOT], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
     const finish = (text, isError) => {
       if (done) return
       done = true
       clearTimeout(timer)
+      clearTimeout(grace)
       resolve({ content: [{ type: 'text', text }], isError })
     }
+    // runner 只在最后才写 stdout；超时被杀时，已打印的内容和已生效的写操作只在它留下的流式日志里（与钩子的 PARTIAL_READER 同一套）。
+    const timeoutText = () => {
+      const p = partialOf(logName)
+      const ops = p.ops ?? '本程序已生效的写操作：未知（无法读取写操作日志）'
+      return `[RESULT_UNKNOWN] 程序在 ${timeoutMs / 1000} 秒超时被终止，以下是已打印的输出（前 4000 字 + 后 4000 字）` +
+        (ro ? '\n（只读模式：不会修改项目文件）' : '') + '\n' + ops + '\n' + (p.out || out.slice(-4000) || '（无输出）')
+    }
     const timer = setTimeout(() => {
+      killed = true
       try { child.kill() } catch {}
-      finish(`[RESULT_UNKNOWN] 程序在 ${timeoutMs / 1000} 秒超时被终止。已打印的输出：\n${out.slice(-4000) || '（无输出）'}`, true)
+      // 等子进程真正退出再读日志（Windows 上 kill 不是同步的），最多再等 2 秒
+      grace = setTimeout(() => finish(timeoutText(), true), 2000)
     }, timeoutMs + 2000)
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', d => { out += d })
     child.stderr.on('data', d => { err = (err + d).slice(-4000) })
     child.on('error', e => finish(`run_code 启动失败：${e?.message ?? e}`, true))
-    child.on('close', code => finish(out + (err ? '\n[stderr] ' + err.slice(0, 2000) : ''), code !== 0))
+    child.on('close', code => finish(killed ? timeoutText() : out + (err ? '\n[stderr] ' + err.slice(0, 2000) : ''), killed || code !== 0))
     child.stdin.end(stdin)
   })
 
