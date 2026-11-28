@@ -72,6 +72,22 @@ test('用户回复取消计时', async ($, on) => {
   expect(nudges).toHaveLength(0)
 })
 
+test('非用户来源的轮次不打断等待：后台通知结束后重新计时', async ($, on) => {
+  const { clock, nudges } = setup(on)
+  await $.turn.complete(done('选 A 还是 B？ [待确认]'))
+  await clock.advance(2 * MIN)
+  await $.prompt.submit({ text: '<task-notification>', origin: { kind: 'task-notification' } } as any)
+  await $.turn.complete(done('后台任务完成，结果是 X。'))
+  await $.prompt.submit({ text: 'job done', origin: { kind: 'plugin', name: 'delegate' } } as any)
+  await $.turn.complete(done('delegate 已完成。'))
+  await clock.advance(5 * MIN + 1)
+  expect(nudges.filter(t => t.includes('[away-autopilot]'))).toHaveLength(1)
+  // 推进那一轮没再写标记：不再计时
+  await $.turn.complete(done('按 A 做完了。'))
+  await clock.advance(30 * MIN)
+  expect(nudges.filter(t => t.includes('[away-autopilot]'))).toHaveLength(1)
+})
+
 test('调用 pause 后不再推进，用户回来后恢复', async ($, on) => {
   const { clock, nudges } = setup(on)
   await $.session.start({ source: 'startup', cwd: '.' } as any)
