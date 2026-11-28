@@ -1,10 +1,12 @@
 // cc-restart: let the model restart the Claude desktop app, then wake every
-// session that was working again. The tool records one entry per session in
-// pending.json; a detached PowerShell worker (handed to WMI, so it cannot die
-// with this process) restarts the desktop and reopens each session with
-// 'claude --desktop --resume <id>'; each session's 'session.start' reads its
-// own entry, submits the wake-up message when asked to, and removes just that
-// entry under a lock.
+// session that was working again. The tool records one entry, for the asking
+// session, in pending.json, with the other sessions listed inside it; a
+// detached PowerShell worker (handed to WMI, so it cannot die with this
+// process) stops the desktop, stamps the entry with restartedAt, and starts the
+// desktop again. A one-shot scheduled task, created in the tool's first step,
+// reopens the asking session with send_message; its 'session.start' reads the
+// stamped entry, submits the wake-up message (which tells it to message the
+// other sessions), and removes the entry under a lock.
 //
 // A hooks module may import its own files and "claude-code" only, so every
 // file and process operation goes through $.

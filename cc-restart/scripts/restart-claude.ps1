@@ -307,11 +307,16 @@ if ($Consume) {
   try {
     try { $taken = $mutex.WaitOne(5000) } catch { $taken = $false }
     if ($SessionId -and (Test-Path -LiteralPath $PendingPath)) {
-      $items = @(Read-Marker)
+      # Read-Marker also emits its log line on an unreadable marker: never write that back.
+      $all = @(Read-Marker)
+      $items = @($all | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] -and $_.sessionId })
       $kept = @($items | Where-Object { [string]$_.sessionId -ne $SessionId })
       $remaining = $kept.Count
       $removed = $kept.Count -lt $items.Count
-      if ($kept.Count -eq 0) {
+      if ($items.Count -ne $all.Count) {
+        $removed = $false
+        $remaining = $items.Count
+      } elseif ($kept.Count -eq 0) {
         Remove-Item -LiteralPath $PendingPath -Force -ErrorAction SilentlyContinue
       } else {
         $json = ConvertTo-Json -InputObject $kept -Depth 8
