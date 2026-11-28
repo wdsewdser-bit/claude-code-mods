@@ -43,7 +43,9 @@ const view = ({protocol,group:g}) => ({id:g.name || g.prefix,name:g.name || g.pr
 // A file lock serializes delegate writers; If-Match also detects external edits.
 async function locked(fn) {
  const lock=path.join(home,'.claude','delegate','cpa-admin.lock'); let fd
- try { fd=fs.openSync(lock,'wx') } catch { throw new Error('另一个 CPA 写入正在执行；请稍后重试（崩溃后可移除 cpa-admin.lock）') }
+ // 新装的机器上还没有 ~/.claude/delegate：先建目录；只有 EEXIST 才是“有人在写”，其他错误照原样报。
+ fs.mkdirSync(path.dirname(lock),{recursive:true})
+ try { fd=fs.openSync(lock,'wx') } catch(e) { if(e?.code==='EEXIST') throw new Error('另一个 CPA 写入正在执行；请稍后重试（崩溃后可移除 cpa-admin.lock）'); throw e }
  try { return await fn() } finally { fs.closeSync(fd); fs.unlinkSync(lock) }
 }
 async function replace(protocol, transform) {
@@ -58,10 +60,12 @@ export async function execute(command, input={}, arg='') {
  if(command==='save') return locked(async()=>{
    const {id,name=id,protocol,baseUrl}=input
    if(!/^[a-zA-Z0-9_-]+$/.test(id||'') || !String(name).trim() || !families[protocol]) throw new Error('无效的 id / 名称 / 协议')
-   let u; try { u=new URL(String(baseUrl||'').trim()) } catch { throw new Error('无效的 base-url') }; if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash) throw new Error('无效的 base-url')
+   // 粘贴带进来的首尾空白、末尾斜杠只在这里清一次：校验和写进 CPA 的是同一个值。
+   const cleanBase=String(baseUrl||'').trim().replace(/\/+$/,'')
+   let u; try { u=new URL(cleanBase) } catch { throw new Error('无效的 base-url') }; if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.search||u.hash) throw new Error('无效的 base-url')
    if(!Array.isArray(input.models)||input.models.some(m=>typeof m!=='string'||!m.trim())) throw new Error('models 必须是模型 ID 数组')
    const all=await groups(); const old=all.find(x=>x.group.name===id || x.group.prefix===id)
-   const g={...(old?.group||{}),name:id,prefix:id,'base-url':baseUrl.replace(/\/$/,''),keys:input.key===undefined?old?.group.keys||[]:[{'api-key':input.key}],models:[...new Set(input.models)].map(m=>{const prev=old?.group.models?.find(x=>x.name===m);return {...prev,name:m,alias:m,thinking:{levels:['low','medium','high','xhigh','max']},...(input.isCompat!==undefined?{'is-compat':!!input.isCompat}:protocol==='chat'&&prev?.['is-compat']===undefined?{'is-compat':true}:{})}})}
+   const g={...(old?.group||{}),name:id,prefix:id,'base-url':cleanBase,keys:input.key===undefined?old?.group.keys||[]:[{'api-key':input.key}],models:[...new Set(input.models)].map(m=>{const prev=old?.group.models?.find(x=>x.name===m);return {...prev,name:m,alias:m,thinking:{levels:['low','medium','high','xhigh','max']},...(input.isCompat!==undefined?{'is-compat':!!input.isCompat}:protocol==='chat'&&prev?.['is-compat']===undefined?{'is-compat':true}:{})}})}
    if(!g.keys.some(k=>k['api-key'])) throw new Error('新增供应商需要 key')
    await replace(protocol, arr=>[...arr.filter(x=>x.name!==id && x.prefix!==id),g])
    if(old && old.protocol!==protocol) { try { await replace(old.protocol,arr=>arr.filter(x=>x.name!==id && x.prefix!==id)) } catch { throw new Error('新协议已保存，旧协议删除失败；请刷新并重试') } }
