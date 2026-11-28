@@ -121,7 +121,10 @@ const PROBE = new Set(['Bash', 'PowerShell', 'mcp__ptc-run__run_code'])
  * debugger, or a browser. It is never counted and never refused.
  */
 const MAIN_ONLY: readonly RegExp[] = [
-  /\bclaude\b[^\n]*?(?:\s-p\b|\s--print\b|--version\b|--doctor\b)/,
+  // `claude` must be the command word of a segment (after env assignments, npx/bunx or a path; a quote
+  // or a bracket opens one too, as in run_code's `tools.bash({ command: 'claude -p …' })`), and the flag
+  // must sit in that same segment: `cd …/claude-code-mods && mkdir -p out` is not a probe.
+  /(?:^|[;&|(\n'"`])\s*(?:\w+=\S*\s+)*(?:(?:npx|bunx)\s+)?(?:[^\s;&|'"`]*[/\\])?claude(?:\.exe|\.cmd)?['"]?(?=\s)[^;&|\n'"`]*?\s(?:-p|--print|--version|--doctor)\b/,
   /--inspect(?:-brk)?\b/,
   /\bdebugpy\b/,
   /\bgdb\b/,
