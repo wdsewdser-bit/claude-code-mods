@@ -26,12 +26,6 @@ if (-not $claude) {
 if (-not $claude) { throw 'Claude Code was not found on PATH or in the Claude desktop app.' }
 
 New-Item -ItemType Directory -Force $WorkDir | Out-Null
-Remove-Item Env:CLAUDE_CODE_PROMPT_CACHE_TTL, Env:FORCE_PROMPT_CACHING_5M -ErrorAction SilentlyContinue
-switch ($Ttl) {
-  '5m' { $env:CLAUDE_CODE_PROMPT_CACHE_TTL = '5m' }
-  '1h' { $env:CLAUDE_CODE_PROMPT_CACHE_TTL = '1h' }
-  'force5m' { $env:FORCE_PROMPT_CACHING_5M = '1' }
-}
 
 $skills = Join-Path $HOME '.claude\skills'
 $arguments = @()
@@ -44,5 +38,23 @@ Write-Host "Claude Code: $claude"
 Write-Host "TTL cell: $Ttl   working directory: $WorkDir"
 Write-Host 'In the session: /cache-keeper experiment preflight, then /cache-keeper experiment <plan>'
 
-Push-Location $WorkDir
-try { & $claude @arguments } finally { Pop-Location }
+# $env: is process-wide: the script runs in the caller's shell, so the cell's
+# TTL variables are put back afterwards (assigning $null removes one).
+$savedTtl = $env:CLAUDE_CODE_PROMPT_CACHE_TTL
+$savedForce5m = $env:FORCE_PROMPT_CACHING_5M
+$pushed = $false
+try {
+  Remove-Item Env:CLAUDE_CODE_PROMPT_CACHE_TTL, Env:FORCE_PROMPT_CACHING_5M -ErrorAction SilentlyContinue
+  switch ($Ttl) {
+    '5m' { $env:CLAUDE_CODE_PROMPT_CACHE_TTL = '5m' }
+    '1h' { $env:CLAUDE_CODE_PROMPT_CACHE_TTL = '1h' }
+    'force5m' { $env:FORCE_PROMPT_CACHING_5M = '1' }
+  }
+  Push-Location $WorkDir
+  $pushed = $true
+  & $claude @arguments
+} finally {
+  if ($pushed) { Pop-Location }
+  $env:CLAUDE_CODE_PROMPT_CACHE_TTL = $savedTtl
+  $env:FORCE_PROMPT_CACHING_5M = $savedForce5m
+}
