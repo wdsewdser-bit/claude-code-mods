@@ -51,7 +51,7 @@
     "maxIdleKeepalives": {
       "type": "number",
       "title": "Keepalives per idle stretch",
-      "description": "Keepalives allowed between two real requests (3 covers about four idle hours at a 1-hour TTL). 0 = the API-price break-even against one cache rewrite.",
+      "description": "Keepalives allowed between two real requests (3 covers about four idle hours at a 1-hour TTL). 0 = the API-price break-even against one cache rewrite (a model missing from the price table falls back to 3).",
       "default": 3
     },
     "subagentKeepalives": {
