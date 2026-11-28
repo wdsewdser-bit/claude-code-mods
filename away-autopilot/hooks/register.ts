@@ -110,6 +110,8 @@ export const register: Register = (on, options) => {
   let paused = false
   // 桌面端用 wrap_up 的 ask 向用户提问，且之后不再写文字，所以不会有 MARKER
   let askedThisTurn = false
+  // 已在等用户本人回复：后台通知、delegate 投递等非用户来源的轮次结束后照样重新计时，直到用户本人回复、插件自己推进或 pause
+  let awaitingUser = false
 
   // 取消待触发的提示，返回状态栏应显示的文字
   const clear = () => {
@@ -134,6 +136,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'mcp__away-autopilot__pause' }, $ => {
     paused = true
+    awaitingUser = false
     void $.ui.status(clear())
     return { result: 'paused', text: '已暂停自动推进，等待用户回复。' }
   })
@@ -153,6 +156,7 @@ export const register: Register = (on, options) => {
     if (isUserOrigin(e.origin as { kind: string; name?: unknown; asUser?: unknown })) {
       autoCount = 0
       paused = false
+      awaitingUser = false
     }
     void $.ui.status(clear())
     return next(e)
@@ -160,12 +164,15 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
-    const waiting = askedThisTurn || e.answer.includes(MARKER)
+    const waiting = askedThisTurn || e.answer.includes(MARKER) || awaitingUser
     askedThisTurn = false
     if (e.reason === 'answer' && !paused && waiting && autoCount < hardCap) {
       timer?.cancel()
+      awaitingUser = true
       timer = $.clock.after(idleMs, () => {
         timer = undefined
+        // 推进这一轮由模型重新决定是否还在等：再写标记或 ask 才会再计时
+        awaitingUser = false
         autoCount++
         void $.ui.status(undefined)
         void $.prompt.submit({ text: nudge })

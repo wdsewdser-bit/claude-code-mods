@@ -7,10 +7,20 @@
 
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { DEFAULT_MESSAGE, buildPending, digestFromLines, judgeTranscript, interruptedLabel, type SessionInfo } from '../hooks/register.ts'
+import { fileURLToPath } from 'node:url'
+import { DEFAULT_MESSAGE, buildPending, digestFromLines, judgeTranscript, interruptedLabel, type Digest, type SessionInfo } from '../hooks/register.ts'
 
-const script = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'restart-claude.ps1')
+const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'restart-claude.ps1')
+// Same terminal artifacts the tool checks (finishedDelegates in hooks/register.ts).
+const delegateDir = path.join(os.homedir(), '.claude', 'delegate')
+const finishedDelegates = (starts: Digest['delegateStarts']): Set<string> =>
+  new Set(
+    starts
+      .map(job => job.id)
+      .filter(id => fs.existsSync(path.join(delegateDir, 'jobs', id, 'result.json')) || fs.existsSync(path.join(delegateDir, 'results', `${id}.md`))),
+  )
 const ps = (args: string[]): string =>
   execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, ...args], {
     encoding: 'buffer',
@@ -19,7 +29,7 @@ const ps = (args: string[]): string =>
 
 function judge(id: string, transcript: string, tail: string) {
   const digest = digestFromLines(tail.split(/\r?\n/))
-  const verdict = judgeTranscript(digest)
+  const verdict = judgeTranscript(digest, Date.now(), finishedDelegates(digest.delegateStarts))
   console.log(`- ${id}  ${verdict.state === 'working' ? '干活' : '空闲'}`)
   console.log(`    cwd: ${digest.cwd || '(未知)'}`)
   console.log(`    transcript: ${transcript}`)

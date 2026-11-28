@@ -114,10 +114,11 @@ const envFor = (f) => {
   return env
 }
 
-const run = (f, args, homeOverride) => spawnSync(process.execPath, [SCRIPT, ...args], {
+const run = (f, args, homeOverride, cwd) => spawnSync(process.execPath, [SCRIPT, ...args], {
   env: homeOverride ? { ...envFor(f), ...homeOverride } : envFor(f),
   encoding: 'utf8',
   timeout: 120000,
+  cwd,
 })
 
 const exists = (p) => fs.existsSync(p)
@@ -172,6 +173,29 @@ test('apply deletes only the stale, finished, unprotected entries', (t) => {
   assert.equal(exists(f.tmpNew), true)
   assert.equal(exists(path.join(f.roots.locks, 'old.lock')), false)
   assert.equal(exists(path.join(f.roots.locks, 'new.lock')), true)
+})
+
+test('a failed delete is not reported as deleted', (t) => {
+  const f = fixture()
+  t.after(() => {
+    try { fs.chmodSync(f.roots.ccptc, 0o755) } catch { /* ignore */ }
+    fs.rmSync(f.base, { recursive: true, force: true })
+  })
+  // Make the old cc-ptc entry undeletable: on Windows a directory that is a process's working
+  // directory cannot be removed; elsewhere a read-only parent directory refuses the unlink.
+  let cwd
+  if (process.platform === 'win32') cwd = f.tmpOld
+  else if (process.getuid && process.getuid() === 0) {
+    t.skip('root ignores directory permissions')
+    return
+  } else fs.chmodSync(f.roots.ccptc, 0o555)
+  const r = run(f, ['--only', 'tmp', '--apply'], undefined, cwd)
+  assert.equal(r.status, 1, r.stdout + r.stderr)
+  assert.equal(exists(f.tmpOld), true, 'the busy entry is still there')
+  // tmp plans the old cc-ptc entry and the stale lock; only the lock goes.
+  assert.match(r.stdout, /^ {2}deleted 1 of 2 item\(s\), /m)
+  assert.match(r.stdout, /^deleted 1 of 2 item\(s\), /m)
+  assert.match(r.stdout, /1 delete\(s\) failed:/)
 })
 
 test('links and junctions are skipped, never followed', (t) => {

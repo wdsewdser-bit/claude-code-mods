@@ -58,6 +58,12 @@ export type World = {
   sent: { to: string; text: string }[]
   /** What `$.settings.read()` answers. */
   settings: Record<string, unknown>
+  /** What `$.session.id()` answers: a test switches it to play a resume. */
+  sessionId: string
+  /** The model the session and its steps answer with. */
+  model: string
+  /** Tails of files that are there but whose read fails. */
+  unreadable: string[]
 }
 
 /**
@@ -86,6 +92,9 @@ export const world = (
     agents: [],
     sent: [],
     settings: {},
+    sessionId,
+    model: MODEL,
+    unreadable: [],
   }
   mock.env(on, env)
   on('store.get', (_$, e) => ({ value: w.store.get(e.key) }))
@@ -104,8 +113,10 @@ export const world = (
   })
   on('fs.read', (_$, e) => {
     const text = fileAt(w, e.path)
+    if (w.unreadable.some(tail => slashed(e.path).endsWith(tail))) return { deny: `EBUSY: ${e.path}` }
     return text === undefined ? { deny: `ENOENT: ${e.path}` } : { value: text }
   })
+  on('fs.exists', (_$, e) => ({ value: fileAt(w, e.path) !== undefined }))
   on('fs.list', (_$, e) => ({
     value: [...w.files.keys()]
       .filter(path => path.startsWith(`${slashed(e.path)}/`))
@@ -119,8 +130,8 @@ export const world = (
   }))
   on('process.run', () => ({ deny: 'no processes in tests' }))
   on('settings.read', () => ({ value: w.settings as never }))
-  on('session.id', () => ({ value: sessionId }))
-  on('session.model', () => ({ value: MODEL }))
+  on('session.id', () => ({ value: w.sessionId }))
+  on('session.model', () => ({ value: w.model }))
   on('session.version', () => ({ value: { version: '2.1.288', base: '2.1.288' } }))
   on('session.usage', () => ({
     value: {
@@ -168,7 +179,7 @@ export const world = (
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('classic.Stop', () => ({}))
   on('turn.step', async function* (_$, e) {
-    const answered = { ...w.stepUsage, model: MODEL }
+    const answered = { ...w.stepUsage, model: w.model }
     w.contextTokens = 50_000
     yield { kind: 'stop', stopReason: 'end_turn', usage: answered }
     return {

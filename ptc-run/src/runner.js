@@ -371,6 +371,18 @@ const ddPlan = (old, a, nt, total, label, fullLen) => {
   const unseen = new Array(ops.length).fill(false);
   for (let i = fe - 1; i >= 0; i--) { const op = ops[i]; if (op.k === "del") continue; if (old.has(op.n + (ops[fe].o - ops[fe].n))) break; unseen[i] = true; }
   for (let i = le + 1; i < ops.length; i++) { const op = ops[i]; if (op.k === "del") continue; if (old.has(op.n + (ops[le].o - ops[le].n))) break; unseen[i] = true; }
+  // A run of added lines between two matched lines is a gap between two earlier reads, not a change, when the old lines
+  // are not adjacent and none between them was ever cached (a deletion there means a cached line, and lines inserted
+  // between two adjacent old lines are a real insertion, so both still show as changes).
+  for (let i = fe + 1, prev = fe; i <= le; i++) {
+    if (ops[i].k !== "eq") continue;
+    if (i > prev + 1 && ops[i].o - ops[prev].o > 1) {
+      let cached = false;
+      for (let k = ops[prev].o + 1; k < ops[i].o && !cached; k++) if (old.has(k)) cached = true;
+      if (!cached) for (let t = prev + 1; t < i; t++) unseen[t] = true;
+    }
+    prev = i;
+  }
   let adds = 0, dels = 0, unseenCount = 0;
   const deltas = new Set();
   for (let i = 0; i < ops.length; i++) {
@@ -525,7 +537,7 @@ const ddApply = (text) => {
     const rep = ddCandidate(c.r, c.r.lines.slice(0, c.n), seg.length, tag);
     if (rep === undefined) {
       const start = out.length + (c.pos - cur);
-      ddKept.push({ tag: tag, start: start, end: start + seg.length });
+      ddKept.push({ tag: tag, start: start, end: start + seg.length, key: c.r.key, a: c.r.a, seg: seg });
       continue;
     }
     out += text.slice(cur, c.pos) + rep;
@@ -535,12 +547,25 @@ const ddApply = (text) => {
   return out + text.slice(cur);
 };
 // When the output gets truncated, the lines that fell into the dropped middle never reached the model: forget them.
+// from/to are offsets in ddApply's output. A kept segment that only partly falls into the cut (one big print usually
+// straddles both ends) loses exactly the lines that overlap it; a line cut in half counts as not shown.
 const ddPrune = (from, to) => {
   if (ddKept.length === 0 || to <= from) return;
-  const dropped = new Set(ddKept.filter((k) => k.start >= from && k.end <= to).map((k) => k.tag));
-  if (dropped.size === 0) return;
-  for (const e of ddFiles.values()) for (const [num, l] of [...e.lines]) if (dropped.has(l.s)) e.lines.delete(num);
-  ddDirty = true;
+  for (const k of ddKept) {
+    if (k.end <= from || k.start >= to) continue;
+    const e = ddFiles.get(k.key);
+    if (!e) continue;
+    let ls = 0;
+    for (let i = 0; ls <= k.seg.length; i++) {
+      let le = k.seg.indexOf(NL, ls);
+      if (le < 0) le = k.seg.length;
+      if (k.start + le > from && k.start + ls < to) {
+        const l = e.lines.get(k.a + i);
+        if (l && l.s === k.tag) { e.lines.delete(k.a + i); ddDirty = true; }
+      }
+      ls = le + 1;
+    }
+  }
 };
 // Persists the record: everything in ddFiles is text the model has actually been shown.
 const ddSave = () => {
@@ -722,7 +747,7 @@ const capWrite = (bytes, what) => {
   if (bytes > MAX_WRITE_BYTES) throw E("OUTPUT_LIMIT", what + " would be " + bytes + " bytes, over the " + (MAX_WRITE_BYTES / 1048576) + " MiB write limit (" + MAX_WRITE_BYTES + " bytes); nothing was written", "Split it: write the first part, then append or edit the rest (tools.edit / tools.bash), or narrow the replacement.");
 };
 const BG_WRAP2 = 'const fs=require("fs"),cp=require("child_process");const [id,d,cmd,cwd,bash]=process.argv.slice(1);' +
-  'const stf=d+"/"+id+".st";const done=(code,sig,timedOut)=>{try{fs.writeFileSync(stf,JSON.stringify({code:code,sig:sig,timedOut:!!timedOut,t:Date.now()}))}catch{};process.exit(0)};' +
+  'const stf=d+"/"+id+".st";const done=(code,sig,timedOut)=>{try{const j=JSON.stringify({code:code,sig:sig,timedOut:!!timedOut,t:Date.now()}),tmp=stf+".tmp";try{fs.writeFileSync(tmp,j);fs.renameSync(tmp,stf)}catch{try{fs.unlinkSync(tmp)}catch{};fs.writeFileSync(stf,j)}}catch{};process.exit(0)};' +
   'let c;try{c=cp.spawn(bash,["-c",cmd],{cwd:cwd,stdio:["ignore","pipe","pipe"],windowsHide:true})}catch(e){try{fs.appendFileSync(d+"/"+id+".err",String(e))}catch{};done(null,"error")}' +
   'const w=(f,b)=>{try{fs.appendFileSync(d+"/"+id+f,b)}catch{}};c.stdout.on("data",b=>w(".out",b));c.stderr.on("data",b=>w(".err",b));' +
   'c.on("close",(code,sig)=>done(code,sig,false));c.on("error",e=>{w(".err",String(e));done(null,"error")});' +
@@ -812,6 +837,13 @@ const startBgJob = (command, cd, env) => {
 const bgFile = (id, ext) => path.join(bgDir, id + ext);
 const bgText = (id, ext) => { try { return fs.readFileSync(bgFile(id, ext), "utf8"); } catch { return ""; } };
 const bgStat = (id) => { try { return JSON.parse(fs.readFileSync(bgFile(id, ".st"), "utf8")); } catch { return null; } };
+// The wrappers publish .st by rename, but a state file that exists and does not parse yet (being written in place)
+// means the command HAS finished: re-read it for up to ~0.5 s instead of treating it as missing. null = no state.
+const bgStatWait = (id) => {
+  let st = bgStat(id);
+  for (let i = 0; !st && i < 50 && fs.existsSync(bgFile(id, ".st")); i++) { sleepMs(10); st = bgStat(id); }
+  return st;
+};
 // "done" | "timeout" | "overflow"; sleeps between polls, so waiting costs no CPU.
 const waitJob = (id, timeoutMs, capBytes) => {
   const t0 = Date.now(), end = t0 + (timeoutMs > 0 ? timeoutMs : 0);
@@ -828,7 +860,7 @@ const waitJob = (id, timeoutMs, capBytes) => {
   }
 };
 const dropJob = (id) => { // a foreground command that finished normally leaves nothing behind (its id was never returned)
-  for (const ext of [".json", ".out", ".err", ".st", ".mix"]) { try { fs.unlinkSync(bgFile(id, ext)); } catch {} }
+  for (const ext of [".json", ".out", ".err", ".st", ".st.tmp", ".mix"]) { try { fs.unlinkSync(bgFile(id, ext)); } catch {} }
 };
 const killJobTree = (id) => { // by the recorded wrapper pid only, never by a command-line search
   try {
@@ -866,10 +898,12 @@ tools.bash = (a) => {
   if (how === "overflow") { killJobTree(id); throw E("OUTPUT_LIMIT", "command output exceeded 256MB", "Redirect output to a file or filter it in the command."); }
   const stdout = bgText(id, ".out"), stderr = bgText(id, ".err");
   if (how === "timeout") return { code: null, stdout, stderr, timedOut: true, promoted: true, jobId: id };
-  const st = bgStat(id);
+  const st = bgStatWait(id);
+  // The state file exists (waitJob saw it), so the command finished: an unreadable one must never run it again.
+  if (!st) throw E("RESULT_UNKNOWN", "the command finished but its state file could not be read (job " + id + ")", "Do not rerun it blindly: read the result with tools.job({id:\"" + id + "\"}), or check its effects first.");
   // sig "error" with no code means the wrapper could not spawn bash: the command never started, so the old
   // spawnSync path (which retries through a shell) reproduces the previous result exactly.
-  if (!st || (st.sig === "error" && st.code === null)) return syncBash(command, cd, timeoutMs, env);
+  if (st.sig === "error" && st.code === null) return syncBash(command, cd, timeoutMs, env);
   if (st.timedOut) return { code: null, stdout, stderr, timedOut: true, promoted: true, jobId: id }; // the job's own 2h cap
   dropJob(id);
   return { code: st.code, stdout, stderr };
@@ -885,7 +919,8 @@ tools.sh = (command, opts) => {
   const timeoutMs = optInt(o.timeoutMs, "timeoutMs", 120000, 1, 3600000);
   let cd = cwd;
   if (o.cwd !== undefined && o.cwd !== null) cd = abs(reqStr(o.cwd, "cwd"));
-  const r = tools.bash({ command, cwd: cd, timeoutMs, promote: false });
+  // the legacy bash itself: in DSH mode tools.bash is replaced by the async dsh.bash, which needs a description
+  const r = legacyBash({ command, cwd: cd, timeoutMs, promote: false });
   const out = typeof r.stdout === "string" ? r.stdout : "", err = typeof r.stderr === "string" ? r.stderr : "";
   const merged = out + (err ? (out && !out.endsWith(NL) ? NL : "") + err : "");
   const ls = merged.replace(/\r\n/g, NL).split(NL);
@@ -930,7 +965,7 @@ tools.job = (a) => {
   let out = "", err = "";
   try { out = fs.readFileSync(path.join(bgDir, id + ".out"), "utf8"); } catch {}
   try { err = fs.readFileSync(path.join(bgDir, id + ".err"), "utf8"); } catch {}
-  const st = fs.existsSync(stf) ? JSON.parse(fs.readFileSync(stf, "utf8")) : null;
+  const st = bgStatWait(id); // still unreadable: reported as not done yet, never a SyntaxError
   const tail = (s) => s.length <= tailChars ? s : "…[省略 " + (s.length - tailChars) + " 字]…\n" + s.slice(-tailChars);
   const r = { id, done: !!st, code: st ? st.code : null, stdout: tail(out), stderr: tail(err) };
   if (st && st.timedOut) r.timedOut = true;
@@ -1828,7 +1863,7 @@ dsh.grep = dshWrap("grep", (a) => {
 });
 // background jobs: one detached node wrapper per command; state lives in files so later run_code calls can read it
 const BG_WRAP = 'const fs=require("fs"),cp=require("child_process");const [id,d,cmd,cwd,bash]=process.argv.slice(1);' +
-  'const f=d+"/"+id+".out",stf=d+"/"+id+".st";const done=(code,sig,timedOut)=>{try{if(!fs.existsSync(stf))fs.writeFileSync(stf,JSON.stringify({code:code,sig:sig,timedOut:!!timedOut,t:Date.now()}))}catch{};process.exit(0)};' +
+  'const f=d+"/"+id+".out",stf=d+"/"+id+".st";const done=(code,sig,timedOut)=>{try{if(!fs.existsSync(stf)){const j=JSON.stringify({code:code,sig:sig,timedOut:!!timedOut,t:Date.now()}),tmp=stf+".tmp";try{fs.writeFileSync(tmp,j);fs.renameSync(tmp,stf)}catch{try{fs.unlinkSync(tmp)}catch{};fs.writeFileSync(stf,j)}}}catch{};process.exit(0)};' +
   'const c=cp.spawn(bash,["-c",cmd],{cwd:cwd,stdio:["ignore","pipe","pipe"],windowsHide:true});const w=b=>fs.appendFileSync(f,b);c.stdout.on("data",w);c.stderr.on("data",w);' +
   'c.on("close",(code,sig)=>done(code,sig,false));c.on("error",e=>{fs.appendFileSync(f,String(e));done(null,"error")});' +
   'const t=setTimeout(()=>{try{if(process.platform==="win32")cp.spawnSync("taskkill",["/pid",String(c.pid),"/T","/F"],{windowsHide:true});else c.kill("SIGKILL")}catch{};done(null,"timeout",true)},' + BG_MAX_MS + ');if(t.unref)t.unref();';
@@ -1841,7 +1876,7 @@ const spillTail = (s) => {
 // Foreground wrapper for the dsh dialect: .out/.err stay separate (the foreground result needs both) and .mix holds
 // stdout+stderr interleaved, which is what job_output reads for a promoted job (the same merged view as BG_WRAP).
 const BG_WRAP_D = 'const fs=require("fs"),cp=require("child_process");const [id,d,cmd,cwd,bash]=process.argv.slice(1);' +
-  'const stf=d+"/"+id+".st";const done=(code,sig,timedOut)=>{try{if(!fs.existsSync(stf))fs.writeFileSync(stf,JSON.stringify({code:code,sig:sig,timedOut:!!timedOut,t:Date.now()}))}catch{};process.exit(0)};' +
+  'const stf=d+"/"+id+".st";const done=(code,sig,timedOut)=>{try{if(!fs.existsSync(stf)){const j=JSON.stringify({code:code,sig:sig,timedOut:!!timedOut,t:Date.now()}),tmp=stf+".tmp";try{fs.writeFileSync(tmp,j);fs.renameSync(tmp,stf)}catch{try{fs.unlinkSync(tmp)}catch{};fs.writeFileSync(stf,j)}}}catch{};process.exit(0)};' +
   'const c=cp.spawn(bash,["-c",cmd],{cwd:cwd,stdio:["ignore","pipe","pipe"],windowsHide:true});const w=(e,b)=>{try{fs.appendFileSync(d+"/"+id+e,b)}catch{}};' +
   'c.stdout.on("data",b=>{w(".out",b);w(".mix",b)});c.stderr.on("data",b=>{w(".err",b);w(".mix",b)});' +
   'c.on("close",(code,sig)=>done(code,sig,false));c.on("error",e=>{w(".err",String(e));w(".mix",String(e));done(null,"error")});' +
@@ -1871,7 +1906,7 @@ dsh.bash = dshWrap("bash", (a) => {
   const id = startDshJob(a, c, BG_WRAP_D, true);
   const how = waitJob(id, timeoutMs, BG_SYNC_MAX);
   if (how === "overflow") { killJobTree(id); throw E("OUTPUT_LIMIT", "command output exceeded 256MB", "Redirect output to a file or filter it in the command."); }
-  const st = how === "done" ? bgStat(id) : null;
+  const st = how === "done" ? bgStatWait(id) : null;
   const res = { kind: "foreground", exitCode: st ? st.code : null, signal: null, timedOut: !st || !!st.timedOut, aborted: false, timeoutMs, stdout: spillTail(bgText(id, ".out")), stderr: spillTail(bgText(id, ".err")) };
   if (!st || st.timedOut) { res.promoted = true; res.taskId = id; } // still running (or hit the 2h cap): read it with job_output
   else dropJob(id);
@@ -2035,8 +2070,8 @@ dsh.job_output = dshWrap("job_output", (a) => {
   const text = buf.subarray(meta.read).toString("utf8");
   meta.read = buf.length; fs.writeFileSync(mf, JSON.stringify(meta));
   const job = { id, kind: meta.kind, label: meta.label, status: "running", startedAt: meta.startedAt };
-  if (fs.existsSync(stf)) {
-    const s = JSON.parse(fs.readFileSync(stf, "utf8"));
+  const s = bgStatWait(id);
+  if (s) {
     job.status = s.code === 0 ? "completed" : s.sig ? "killed" : "failed";
     job.detail = "exit code " + s.code; job.finishedAt = s.t;
   }
@@ -2150,9 +2185,9 @@ const SESSION_INDEX = SESSION_DIR ? path.join(SESSION_DIR, "index.json") : null;
 const LIB_FORMAT = '{"version":1,"functions":{"<name>":{"source":"(tools, ...args) => { ... }","doc":"one line"}}}';
 const libNotes = [];
 const libFuncs = new Map(); // name -> {fn, doc, scope, file}
-// 只读沙箱里本会话还没有库目录时，broker 不会把它加进读根，权限模型报 ERR_ACCESS_DENIED：等同于没有会话库，不提示。
-// In the read-only sandbox a session with no library dir yet lies outside the read roots: treat its library as absent.
-const libRead = (file) => { try { return fs.readFileSync(file, "utf8"); } catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR" || (e.code === "ERR_ACCESS_DENIED" && file === LIB_SESSION)) return null; throw e; } };
+// Read-only mode: the broker grants read access to a library only when it exists, so ERR_ACCESS_DENIED there means
+// "no such file" too (an empty layer, not a warning on every run).
+const libRead = (file) => { try { return fs.readFileSync(file, "utf8"); } catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR" || (RO && e.code === "ERR_ACCESS_DENIED")) return null; throw e; } };
 const libCompile = (source) => { const fn = new Function("return (" + source + ")")(); return typeof fn === "function" ? fn : null; };
 const libWarn = (text) => { libNotes.push("[lib] " + text + "（程序照常运行）"); };
 // Session libraries of conversations nobody touched for 30 days go; at most one sweep a day, never a failure. Read-only
@@ -2270,10 +2305,12 @@ const AF = Object.getPrototypeOf(async function () {}).constructor;
   if (out !== undefined) body += (body ? NL : "") + fmt(out);
   // Output-layer dedup: only the program's own output (console.log + returned value) is touched, never a tool result.
   body = ddApply(body);
+  // ddAt: where ddApply's output starts inside body, bodyAt: where body starts inside text (for the truncation prune).
+  let ddAt = 0, bodyAt = 0;
   // A library that only partly loaded still runs: one warning line first, then the program's own output.
-  if (libNotes.length) body = libNotes.join(NL) + (body ? NL + NL + body : "");
+  if (libNotes.length) { const pre = libNotes.join(NL) + (body ? NL + NL : ""); ddAt = pre.length; body = pre + body; }
   let text = body;
-  if (!err) { const w = multiText(); if (w) text = w + (body ? NL + NL + body : ""); }
+  if (!err) { const w = multiText(); if (w) { text = w + (body ? NL + NL + body : ""); bodyAt = w.length + 2; } }
   // Every write that took effect closes a successful result too: ctx-mod reads this list to know which files the
   // session changed, since a path held in a variable or matched by a glob is not visible in the program text.
   // The multi-place warning above already names its files, so only the rest are listed here.
@@ -2289,6 +2326,7 @@ const AF = Object.getPrototypeOf(async function () {}).constructor;
     if (/\.(catch|then) is not a function/.test(String(err && err.message))) m += NL + "hint: tools.* 是同步的，用 try/catch，不要链 .then/.catch";
     const et = errText(err);
     text = et ? et + NL + NL + m + (body ? NL + NL + body : "") : opsText() + NL + NL + m + (body ? NL + NL + body : "");
+    bodyAt = text.length - body.length; // body closes the error text (the stats line below comes after it)
   }
   const ddHits = ddStats.hits - ddBase.hits, ddSaved = ddStats.savedChars - ddBase.savedChars;
   if (DEDUP_ON && ddHits > 0) text += (text ? NL + NL : "") + "[read-dedup] 本次 " + ddHits + " 段输出以提示/差异代替，省 " + ddSaved + " 字符；会话累计 " + ddStats.hits + " 次 / " + ddStats.savedChars + " 字符（记录：cc-ptc/" + scope + "/read-dedup-" + DEDUP_TAG + ".json；关闭：PTC_RUN_READ_DEDUP=0）";
@@ -2301,7 +2339,7 @@ const AF = Object.getPrototypeOf(async function () {}).constructor;
     let tailStart = text.indexOf(NL, text.length - tailLen);
     if (tailStart < 0 || tailStart <= headEnd) tailStart = text.length - tailLen;
     // Lines that fall into the dropped middle never reach the model: forget them instead of claiming they did.
-    ddPrune(headEnd - (text.length - body.length), tailStart - (text.length - body.length));
+    ddPrune(headEnd - bodyAt - ddAt, tailStart - bodyAt - ddAt);
     const lineAt = (i) => text.slice(0, i).split(NL).length;
     const totalLines = text.split(NL).length;
     const fromLine = lineAt(headEnd) + 1, toLine = lineAt(tailStart);

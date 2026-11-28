@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import * as B from '../hooks/lib/bash.ts'
 import * as D from '../hooks/lib/dedup.ts'
 import * as H from '../hooks/lib/handler.ts'
+import { register } from '../hooks/register.ts'
 
 const mkLine = i => 'row ' + i + ' ' + 'x'.repeat(40)
 const fileLines = n => Array.from({ length: n }, (_, i) => mkLine(i + 1))
@@ -233,5 +234,33 @@ test('bash dedup: a tiny file (below MIN_SAVE_CHARS) still gets a stub', async (
   const store2 = H.createStore()
   await doRead(store2, p, 'r1')
   assert.equal((await doRead(store2, p, 'r2')).content, undefined)
+})
+
+// Regression: the session cwd follows a shell `cd`, so the hook takes the base directory from before the command runs.
+// Here cwd() moves to C:/proj/src once the Bash call finishes; `cd src && cat index.ts` is still C:/proj/src/index.ts.
+test('register: Bash `cd DIR && cat` resolves against the cwd from before the command (shared with Read)', async () => {
+  const handlers = new Map()
+  register((event, filter, fn) => {
+    for (const t of [filter?.tool ?? ''].flat()) handlers.set(event + ':' + t, fn)
+    return { catch() {} }
+  })
+  const ls = fileLines(30)
+  let cwd = 'C:/proj'
+  const messages = []
+  const $ = { session: { cwd: async () => cwd, messages: async () => messages }, ui: { log() {} } }
+
+  const br = await handlers.get('tool.call:Bash')($, { tool_use_id: 'b1', command: 'cd src && cat index.ts' }, async () => {
+    cwd = 'C:/proj/src'
+    return { result: { stdout: asOutput(ls), stderr: '' } }
+  })
+  assert.equal(br.result.stdout, asOutput(ls))
+  messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'b1', content: asOutput(ls) }] })
+
+  const content = ls.join('\n')
+  const rr = await handlers.get('tool.call:Read')($, { tool_use_id: 'r1', file_path: 'C:/proj/src/index.ts' }, async () => ({
+    result: { type: 'text', file: { filePath: 'C:/proj/src/index.ts', content, numLines: ls.length, startLine: 1, totalLines: ls.length } },
+  }))
+  assert.notEqual(rr.result.file.content, content, 'the Read should hit the record the Bash read left')
+  assert.match(rr.result.file.content, /未改动/)
 })
 

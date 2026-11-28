@@ -174,6 +174,24 @@ test('a dry run prints the records and the usage, and writes nothing at all', as
   }
 })
 
+test('a dry run of a round over budget says why, and leaves no log behind', async () => {
+  const dir = await makeDir(eligible)
+  try {
+    // One open task whose next step alone is past the 70k budget, so no action tier fits.
+    const huge = { seq: 1, ts: TS, window: 1, request_ref: 1, task_id: 'big', title: '大任务', status: 'in_progress', text: '进展', next_step: '字'.repeat(80_000) }
+    await fs.writeFile(path.join(dir, 'ledger.jsonl'), `${JSON.stringify(huge)}
+`, 'utf8')
+    const run = await runNoter(dir, { backfill: true, extra: ['--backfill-round', '1', '--dry-run'] })
+    expect(run.status).toBe(2)
+    expect(run.calls).toBe(0)
+    expect(run.stderr).toContain('超出预算')
+    expect(await exists(path.join(dir, 'noter.log'))).toBe(false)
+    expect(await exists(path.join(dir, 'backfill-state.json'))).toBe(false)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('the round list names rounds with no ledger record, and spends no call', async () => {
   const dir = await makeDir(eligible)
   try {

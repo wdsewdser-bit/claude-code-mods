@@ -3161,3 +3161,170 @@ describe('keepalive snapshots and the tasks they replace', () => {
     expect(handoff).toContain('自适应力度 v3')
   })
 })
+
+describe('an own file that fails to read at load', () => {
+  /** The same files, with reads of the named paths failing while `failing` says so: never "missing", only "busy". */
+  const flaky = (box: Box, paths: readonly string[]) => {
+    const state = { failing: true, reported: [] as string[] }
+    const io: Io = {
+      ...box.io,
+      read: async path => {
+        if (state.failing && paths.includes(path)) throw new Error('EBUSY: resource busy or locked')
+
+        return box.io.read(path)
+      },
+      exists: async path => box.files.has(path),
+      onWriteError: path => state.reported.push(path),
+    }
+
+    return { io, state }
+  }
+  const open = (seq: number) => ({ task_id: `t${seq}`, title: `任务 ${seq}`, status: 'in_progress', text: `做到第 ${seq} 步`, next_step: '接着做' })
+
+  test('a ledger that was busy once at load keeps its entries when the next one is booked', async () => {
+    const box = makeIo()
+    const first = await freshSession(box)
+    for (const seq of [1, 2, 3]) await first.ledgerAppend(open(seq), env(10_000))
+    await first.flush()
+
+    const { io, state } = flaky(box, [`${DIR}/ledger.jsonl`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    state.failing = false
+    const booked = await reopened.ledgerAppend(open(4), env(10_000))
+    await reopened.flush()
+
+    expect(booked.result).toContain('#L4')
+    expect(readLedger(box).map(entry => entry.task_id)).toEqual(['t1', 't2', 't3', 't4'])
+    expect(readLedger(box).map(entry => entry.seq)).toEqual([1, 2, 3, 4])
+  })
+
+  test('a ledger that stays unreadable is not written over; the entry waits in memory and lands once it can be read', async () => {
+    const box = makeIo()
+    const first = await freshSession(box)
+    for (const seq of [1, 2]) await first.ledgerAppend(open(seq), env(10_000))
+    await first.flush()
+    const original = box.files.get(`${DIR}/ledger.jsonl`)
+
+    const { io, state } = flaky(box, [`${DIR}/ledger.jsonl`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    const booked = await reopened.ledgerAppend(open(3), env(10_000))
+    await reopened.flush()
+
+    expect(booked.result).toContain('没能写进磁盘')
+    expect(box.files.get(`${DIR}/ledger.jsonl`)).toBe(original)
+    expect(state.reported).toContain(`${DIR}/ledger.jsonl`)
+    expect(reopened.unsaved()).toContain('ledger.jsonl')
+
+    state.failing = false
+    await reopened.flush()
+    expect(readLedger(box).map(entry => entry.task_id)).toEqual(['t1', 't2', 't3'])
+    expect(new Set(readLedger(box).map(entry => entry.seq)).size).toBe(3)
+    expect(reopened.unsaved()).toEqual([])
+  })
+
+  test('a meta.json that was busy once at load keeps its lineage and the rest of what it held', async () => {
+    const box = makeIo()
+    const first = await freshSession(box)
+    await first.flush()
+    const lineage = { sessionId: 'older-session', lastWindow: 2, lastSeq: 40, mode: 'reference' }
+    const writes = [{ path: 'src/old.ts', window: 1, seq: 2, ts: 1 }]
+    box.files.set(`${DIR}/meta.json`, JSON.stringify({ ...readMeta(box), lineage, writes, backfillTold: ['old-task'] }))
+
+    const { io, state } = flaky(box, [`${DIR}/meta.json`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    state.failing = false
+    await reopened.record({ uuid: 'p9', role: 'user', isPerson: true, text: '接着做' })
+    await reopened.flush()
+
+    const meta = readMeta(box)
+    expect(meta.lineage).toEqual(lineage)
+    expect(meta.writes).toEqual(writes)
+    expect(meta.backfillTold).toEqual(['old-task'])
+  })
+
+  test('held messages and revokes that were busy once at load survive the next write', async () => {
+    const box = makeIo()
+    const first = createSession(DIR, box.io, DEFAULTS)
+    await first.record({ uuid: 'p1', role: 'user', isPerson: true, text: '不要用 npm。' })
+    await first.record({ uuid: 'p2', role: 'user', isPerson: true, text: '以后一律用 pnpm。' })
+    await first.hold('第一句')
+    await first.decisionRevoke({ seq: 1 })
+    await first.flush()
+
+    const { io, state } = flaky(box, [`${DIR}/held.json`, `${DIR}/decisions.jsonl`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    state.failing = false
+    const id = await reopened.hold('第二句')
+    await reopened.decisionRevoke({ seq: 2 })
+    await reopened.flush()
+
+    expect(id).toBe(2)
+    const held = JSON.parse(box.files.get(`${DIR}/held.json`) ?? '{}') as { items: { id: number; text: string }[] }
+    expect(held.items.map(item => [item.id, item.text])).toEqual([[1, '第一句'], [2, '第二句']])
+    expect(parseJsonl<{ seq: number }>(box.files.get(`${DIR}/decisions.jsonl`) ?? '').map(record => record.seq)).toEqual([1, 2])
+  })
+
+  test('a held.json that stays unreadable is not written over, and the message is not held', async () => {
+    const box = makeIo()
+    const first = createSession(DIR, box.io, DEFAULTS)
+    await first.ready()
+    await first.hold('第一句')
+    await first.flush()
+    const original = box.files.get(`${DIR}/held.json`)
+
+    const { io } = flaky(box, [`${DIR}/held.json`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    expect(await reopened.hold('第二句')).toBe(null)
+    await reopened.flush()
+    expect(box.files.get(`${DIR}/held.json`)).toBe(original)
+  })
+
+  test('an entry kept back lands even when the read succeeds again through a reclaim that writes nothing itself', async () => {
+    const box = makeIo()
+    const first = await freshSession(box)
+    for (const seq of [1, 2]) await first.ledgerAppend(open(seq), env(10_000))
+    await first.flush()
+
+    const { io, state } = flaky(box, [`${DIR}/ledger.jsonl`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    await reopened.ledgerAppend(open(3), env(10_000))
+    state.failing = false
+    // Nothing pending: the merge reads the ledger again and returns without writing.
+    await reopened.mergeBackfill()
+    await reopened.flush()
+
+    expect(readLedger(box).map(entry => entry.task_id)).toEqual(['t1', 't2', 't3'])
+    expect(reopened.unsaved()).toEqual([])
+  })
+
+  test('held messages found only on a later read are leftovers: kept on disk, never handed out to be re-sent', async () => {
+    const box = makeIo()
+    const first = createSession(DIR, box.io, DEFAULTS)
+    await first.ready()
+    await first.hold('上次留下的')
+    await first.flush()
+
+    const { io, state } = flaky(box, [`${DIR}/held.json`])
+    const reopened = createSession(DIR, io, DEFAULTS)
+    await reopened.ready()
+    state.failing = false
+    const id = await reopened.hold('这次的')
+    await reopened.flush()
+
+    expect(id).toBe(2)
+    expect(reopened.heldItems().map(item => item.text)).toEqual(['这次的'])
+    await reopened.release(2)
+    const held = JSON.parse(box.files.get(`${DIR}/held.json`) ?? '{}') as { items: { id: number; text: string }[] }
+    expect(held.items.map(item => [item.id, item.text])).toEqual([[1, '上次留下的']])
+    // The next load sees it as any leftover, which is told to the person rather than re-sent.
+    const later = createSession(DIR, box.io, DEFAULTS)
+    await later.ready()
+    expect(later.heldItems().map(item => item.text)).toEqual(['上次留下的'])
+  })
+})

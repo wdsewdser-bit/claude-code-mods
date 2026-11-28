@@ -49,6 +49,49 @@ test('a main-session-only command is neither execution nor counted', () => {
   expect(classify([u('Bash', { command: 'npm test' })])).toBe('exec')
 })
 
+test('a Claude probe is claude as the command word, with the flag in the same segment', () => {
+  const probes = [
+    'claude --version',
+    'claude -p "hi"',
+    'claude --doctor',
+    'claude.exe --version',
+    'echo hi | claude -p x',
+    'cd x && claude --print hi',
+    'cd C:/repo/claude-code-mods && claude --version',
+    '~/.local/bin/claude -p hi',
+    'CLAUDE_X=1 claude -p hi',
+    'npx claude --version',
+    '& "C:\\tools\\claude.exe" --version',
+    'claude --model "opus" -p x',
+    "claude --model 'opus' -p x",
+    'claude "summarize" --print',
+    '"C:\\Program Files\\nodejs\\claude.cmd" --version',
+    '& "C:\\Program Files\\nodejs\\claude.cmd" -p "hi"',
+    'timeout 60 claude -p x',
+    'sudo claude --doctor',
+    'env FOO=1 claude -p x',
+    'nohup claude -p x',
+    'cmd /c claude --version',
+  ]
+  for (const command of probes) expect(classify([u('Bash', { command })])).toBe('other')
+  expect(classify([u('mcp__ptc-run__run_code', { code: "await tools.bash({ command: 'claude -p x' })" })])).toBe('other')
+  const work = [
+    'cd C:/repo/claude-code-mods && mkdir -p out && npm test',
+    'cd ~/.claude/plugins/foo && npm run build && git log -p -3',
+    'cd D:/x/claude-code-mods && npx tsc -p effort-auto && node --test a.ts',
+    'mkdir -p ~/.claude/x',
+    'node --test claude.test.mjs -p',
+    'claude plugin test foo',
+    'git log -p',
+    'cd "C:/repo/claude-code-mods" && mkdir -p out',
+    'cd "C:/x/claude" && mkdir -p out',
+    'timeout 60 claude plugin test foo',
+    'sudo mkdir -p /opt/claude',
+    'cmd /c "cd C:\\Program Files\\claude-code-mods && tsc -p x"',
+  ]
+  for (const command of work) expect(classify([u('Bash', { command })])).toBe('exec')
+})
+
 test('the reminder comes at remindAt, once per streak', () => {
   const state = createState()
   const config = cfg()

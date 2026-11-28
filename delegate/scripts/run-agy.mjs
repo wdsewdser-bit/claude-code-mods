@@ -484,21 +484,43 @@ export const killTree = pid => {
 }
 
 // One agy turn. Resolves with what the result event said (or why there was none).
-const runTurn = (job, prompt, conversation, control, tr, deadline) =>
+// ptc 服务器从 agy 继承环境：PTC_MCP_CWD 让它暴露 run_code 并以此为工作目录，只读模式加 PTC_RUN_READONLY。
+// 只读沙箱只能读 cwd 和 PTC_RUN_READ_ROOTS：长提示落盘的目录（readDirs）要并进去（保留继承来的），否则 agent 读不到自己的任务。
+export const ptcEnvOf = (job, cwd, base, readDirs = []) => {
+  const env = { ...base }
+  if (job.ptc === false) {
+    delete env.PTC_MCP_CWD
+    delete env.PTC_MCP_SCOPE
+    delete env.PTC_RUN_READONLY
+    delete env.PTC_MCP_MAX_BYTES
+    return env
+  }
+  Object.assign(env, { PTC_MCP_CWD: cwd, PTC_MCP_SCOPE: `agy-${job.jobId ?? 'job'}`, PTC_RUN_READONLY: job.mode === 'work' ? '0' : '1', PTC_MCP_MAX_BYTES: '9500' })
+  if (job.mode !== 'work' && readDirs.length > 0) {
+    const inherited = String(env.PTC_RUN_READ_ROOTS ?? '').split(path.delimiter).map(s => s.trim()).filter(Boolean)
+    env.PTC_RUN_READ_ROOTS = [...new Set([...inherited, ...readDirs])].join(path.delimiter)
+  }
+  return env
+}
+
+// 超过 ARG_MAX 的提示（首个任务和后续插话都一样）写进 dirOf() 给的单独目录，命令行里只留一句指路的话。
+// 返回 { prompt, readDir }：readDir 要交给 ptcEnvOf，只读模式才读得到这个文件。
+export const fitPrompt = (text, dirOf, what = '任务说明') => {
+  if (text.length <= ARG_MAX) return { prompt: text }
+  const dir = dirOf()
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.md`)
+  fs.writeFileSync(file, text)
+  return { prompt: `${what}较长，完整内容在这个文件里，先读完它（只有 run_code 时用 tools.read({ path })），再严格按里面的要求执行：${file}`, readDir: dir }
+}
+
+const runTurn = (job, prompt, conversation, control, tr, deadline, readDirs = []) =>
   new Promise(resolve => {
     const exe = agyExe()
     const cwd = typeof job.cwd === 'string' && job.cwd !== '' ? job.cwd : process.cwd()
     let child
     try {
-      // ptc 服务器从 agy 继承环境：PTC_MCP_CWD 让它暴露 run_code 并以此为工作目录，只读模式加 PTC_RUN_READONLY。
-      const env = { ...process.env }
-      if (job.ptc === false) {
-        delete env.PTC_MCP_CWD
-        delete env.PTC_MCP_SCOPE
-        delete env.PTC_RUN_READONLY
-      } else {
-        Object.assign(env, { PTC_MCP_CWD: cwd, PTC_MCP_SCOPE: `agy-${job.jobId ?? 'job'}`, PTC_RUN_READONLY: job.mode === 'work' ? '0' : '1', PTC_MCP_MAX_BYTES: '9500' })
-      }
+      const env = ptcEnvOf(job, cwd, process.env, readDirs)
       const logFile = path.join(control?.files.dir ?? os.tmpdir(), `agy-cli-${process.pid}-${Date.now()}.log`)
       turnLogs.push({ file: logFile, temp: !control })
       child = spawn(exe, argsOf(job, prompt, conversation, logFile), { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -656,7 +678,7 @@ export const evaluateInteractiveTurn = (steps, startStep, quietMs, errorStallMs 
   return exited ? { done: true, ok: false, error: 'agy 已退出，本轮未完成' } : { done: false }
 }
 
-const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, startLine = 0) =>
+const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, startLine = 0, readDirs = []) =>
   new Promise(resolve => {
     const exe = agyExe()
     const cwd = typeof job.cwd === 'string' && job.cwd !== '' ? job.cwd : process.cwd()
@@ -671,14 +693,7 @@ const runInteractiveTurn = (job, prompt, conversation, control, tr, deadline, st
     let logFile = ''
     try {
       ensureTrustedWorkspace(cwd)
-      const env = { ...process.env }
-      if (job.ptc === false) {
-        delete env.PTC_MCP_CWD
-        delete env.PTC_MCP_SCOPE
-        delete env.PTC_RUN_READONLY
-      } else {
-        Object.assign(env, { PTC_MCP_CWD: cwd, PTC_MCP_SCOPE: `agy-${job.jobId ?? 'job'}`, PTC_RUN_READONLY: job.mode === 'work' ? '0' : '1', PTC_MCP_MAX_BYTES: '9500' })
-      }
+      const env = ptcEnvOf(job, cwd, process.env, readDirs)
       logFile = path.join(control?.files.dir ?? os.tmpdir(), `agy-cli-${process.pid}-${Date.now()}.log`)
       turnLogs.push({ file: logFile, temp: !control })
       const screenArgs = control ? ['--screen', path.join(control.files.dir, `agy-screen-${Date.now()}.log`)] : []
@@ -934,12 +949,16 @@ const main = async () => {
     lockedConv = conversation
     process.on('exit', releaseLock)
   }
-  let prompt = promptOf(job, !conversation)
-  if (prompt.length > ARG_MAX) {
-    const file = path.join(control?.files.dir ?? os.tmpdir(), `task-${Date.now()}.md`)
-    fs.writeFileSync(file, prompt)
-    prompt = `任务说明较长，完整内容在这个文件里，先用读文件工具读完它，再严格按里面的要求执行：${file}`
+  // 长提示单放一个子目录：只读模式只把它加进可读目录，作业目录里的 status/events 不跟着暴露。
+  let taskDir = null
+  const taskDirOf = () => (taskDir ??= control ? path.join(control.files.dir, 'task') : fs.mkdtempSync(path.join(os.tmpdir(), 'agy-task-')))
+  const readDirs = []
+  const fit = (text, what) => {
+    const r = fitPrompt(text, taskDirOf, what)
+    if (r.readDir && !readDirs.includes(r.readDir)) readDirs.push(r.readDir)
+    return r.prompt
   }
+  let prompt = fit(promptOf(job, !conversation))
   const done = (value, code = 0) => {
     if (value?.ok === true && conversation) {
       const cwd = typeof job.cwd === 'string' && job.cwd !== '' ? job.cwd : process.cwd()
@@ -971,7 +990,14 @@ const main = async () => {
     labels = [...new Set(labels)]
     const warn = modelCheckOf(model, labels)
     if (warn) value = { ...value, modelWarning: warn, ...(typeof value.text === 'string' ? { text: `${warn}\n\n${value.text}` } : {}) }
-    const out = { ...value, ms: Date.now() - started, models: model ? [model] : null, servedModels: labels.length ? labels : null, usageParts: { ...tr.usage } }
+    let out = { ...value, ms: Date.now() - started, models: model ? [model] : null, servedModels: labels.length ? labels : null, usageParts: { ...tr.usage } }
+    // 最后一次 drain 之后才到的插话没人读：取出来报给主会话，不能让它以为已经送到。
+    const late = control?.drain() ?? []
+    if (late.length > 0) {
+      const brief = late.map(t => (t.length > 120 ? t.slice(0, 120) + '…' : t).replace(/\s+/g, ' ')).join(' / ')
+      const line = `⚠ 有 ${late.length} 条插话在作业收尾时才到、没送进去：${brief}；要它处理就用 resume 重发`
+      out = { ...out, undelivered: late, text: typeof out.text === 'string' && out.text !== '' ? `${out.text}\n${line}` : line }
+    }
     control?.finish(out)
     finish(out, code)
   }
@@ -982,8 +1008,8 @@ const main = async () => {
   for (;;) {
     const startLine = stepsOf(conversation).length
     const r = await (interactive
-      ? runInteractiveTurn(job, prompt, conversation, control, tr, deadline, startLine)
-      : runTurn(job, prompt, conversation, control, tr, deadline))
+      ? runInteractiveTurn(job, prompt, conversation, control, tr, deadline, startLine, readDirs)
+      : runTurn(job, prompt, conversation, control, tr, deadline, readDirs))
     if (r.error) return done({ ok: false, error: r.error, sessionId: conversation }, 1)
     conversation = r.convId ?? conversation
     const res = r.result
@@ -1020,7 +1046,7 @@ const main = async () => {
     const queued = control?.drain() ?? []
     if (queued.length === 0) break
     for (const q of queued) control?.append({ type: 'sent', text: q })
-    prompt = queued.join('\n\n')
+    prompt = fit(queued.join('\n\n'), '追加的消息')
   }
   const note = notes.map(n => `> ${n}`).join('\n')
   const text = note ? `${note}\n\n${turnText}` : turnText

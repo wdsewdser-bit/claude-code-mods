@@ -169,8 +169,8 @@ export const normalizeReadPaths = (raw: unknown): string[] => {
     if (typeof item !== 'string') continue
     const trimmed = item.trim()
     if (trimmed === '') continue
-    // 盘符根（C:/、D:\）保留分隔符，其余去掉末尾的
-    const cleaned = /^[A-Za-z]:[\\/]?$/.test(trimmed) ? trimmed.slice(0, 2) : trimmed.replace(/[\\/]+$/, '')
+    // 盘符根（C:/、D:\、C:）统一成 C:/，其余去掉末尾的：光一个 'C:' 不是绝对路径，ptc-run 会把它丢掉
+    const cleaned = /^[A-Za-z]:[\\/]?$/.test(trimmed) ? `${trimmed.slice(0, 2)}/` : trimmed.replace(/[\\/]+$/, '')
     if (cleaned === '') continue
     const key = cleaned.toLowerCase()
     if (seen.has(key)) continue
@@ -313,8 +313,9 @@ export const formatList = (
         ? `${st?.phase === undefined ? '' : ` · ${st.phase}`}${st?.lastTool ? ` · 最后工具 ${st.lastTool}` : ''}${st?.retry?.retrying ? ` · 断流，agy 自动重试中（第 ${st.retry.count} 次）` : ''}`
         : ''
     const tail = [
-      rec.status === 'running' || rec.status === 'orphaned'
-        ? `   ↳ 接着做：resume "${rec.sessionId ?? rec.jobId}"（delegate_flash/pro/gpt 的 resume 参数）`
+      // 没有 agent id 就不提 resume：按作业 id resume 会被拒（会话没建起来，只能重新派）。
+      (rec.status === 'running' || rec.status === 'orphaned') && rec.sessionId !== null && rec.sessionId !== ''
+        ? `   ↳ 接着做：resume "${rec.sessionId}"（delegate_flash/pro/gpt 的 resume 参数）`
         : '',
       rec.status === 'running' ? `   ↳ 看进度：delegate_status "${rec.jobId}" · 取消：delegate_cancel "${rec.jobId}"` : '',
       rec.error === undefined ? '' : `   ↳ 失败原因：${rec.error.slice(0, 200)}`,

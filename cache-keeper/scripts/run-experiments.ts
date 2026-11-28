@@ -10,7 +10,8 @@
 //   node scripts/run-experiments.ts --cells keeper:5m,keeper-control:1h --reps 3
 //
 // Options: --model (claude-haiku-5-5) --effort (medium) --reps (3) --tokens
-// (60000) --delay seconds before the first cell (90) --stop-at percent (85).
+// (60000) --delay seconds before the first cell (90) --stop-at percent (85)
+// --data the mod's dataDir, if it was changed (~/.claude/cache-keeper).
 //
 // Leave the account alone while it runs: every other Claude session, the
 // desktop app and claude.ai included, moves the same usage meter.
@@ -24,20 +25,16 @@ import {
   statSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { planDurationSec, planNamed } from '../hooks/lib/experiment.ts'
 import type { Plan } from '../hooks/lib/experiment.ts'
 import { meterDelta } from '../hooks/lib/report.ts'
 import type { RunRecord } from '../hooks/lib/report.ts'
+import { pickClaude, resolveDataDir } from './runner-paths.ts'
 
 type Cell = { plan: Plan; ttl: '5m' | '1h' }
-
-const here = dirname(fileURLToPath(import.meta.url))
-const dataDir = join(homedir(), '.claude', 'cache-keeper')
-const rawDir = join(dataDir, 'raw')
-const workDir = join(homedir(), 'cache-keeper-bench')
 
 const argv = process.argv.slice(2)
 const option = (name: string, fallback: string): string => {
@@ -45,6 +42,12 @@ const option = (name: string, fallback: string): string => {
 
   return at >= 0 ? (argv[at + 1] ?? fallback) : fallback
 }
+
+const here = dirname(fileURLToPath(import.meta.url))
+const workDir = join(homedir(), 'cache-keeper-bench')
+// Where the mod in each cell writes its run records: its dataDir option.
+const dataDir = resolve(resolveDataDir(option('data', '~/.claude/cache-keeper'), homedir(), workDir))
+const rawDir = join(dataDir, 'raw')
 const isDryRun = argv.includes('--dry-run')
 // Haiku by default: a cell only needs cache writes and reads, not capability,
 // and it spends the least of a subscription's quota.
@@ -112,8 +115,8 @@ const findClaude = (): string => {
   const onPath = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['claude'], {
     encoding: 'utf8',
   })
-  const first = onPath.status === 0 ? onPath.stdout.split(/\r?\n/)[0]?.trim() : ''
-  if (first) return first
+  const first = onPath.status === 0 ? pickClaude(onPath.stdout, process.platform, existsSync) : undefined
+  if (first !== undefined) return first
   // The engine the Claude desktop app ships, newest first.
   const packages = join(process.env.LOCALAPPDATA ?? '', 'Packages')
   const found: { path: string; at: number }[] = []
@@ -146,6 +149,7 @@ const cleanEnv = (ttl: string): NodeJS.ProcessEnv => {
 
 const isLoggedIn = (claude: string): boolean => {
   const ran = spawnSync(claude, ['auth', 'status'], { encoding: 'utf8', env: cleanEnv('1h') })
+  if (ran.error !== undefined) fail(`cannot run ${claude}: ${ran.error.message}`)
   try {
     return JSON.parse(ran.stdout).loggedIn === true
   } catch {
@@ -195,6 +199,14 @@ const runCell = async (claude: string, one: Cell, index: number): Promise<Outcom
   )
   let refusal: string | undefined
   let hasExited = false
+  let spawnError: string | undefined
+  // A child that never started emits 'error' instead of 'exit'; unhandled, it
+  // would end the whole run.
+  child.on('error', error => {
+    spawnError ??= error.message
+    hasExited = true
+  })
+  child.stdin.on('error', () => {})
   const watch = (chunk: Buffer): void => {
     const text = chunk.toString('utf8')
     appendFileSync(log, text)
@@ -237,6 +249,7 @@ const runCell = async (claude: string, one: Cell, index: number): Promise<Outcom
 
       return { ok: false, why: `${refusal} (see ${log})` }
     }
+    if (spawnError !== undefined) return { ok: false, why: `cannot run ${claude}: ${spawnError}` }
     if (hasExited) return { ok: false, why: `the session ended early (see ${log})` }
   }
   await stop()

@@ -437,6 +437,34 @@ describe('mergeBackfill', () => {
     expect(lines.map(line => (JSON.parse(line) as LedgerEntry).seq)).toEqual([1, 2])
   })
 
+  test('a claim that failed is not replayed by flush over a newer round the note-taker left', async () => {
+    const box = makeIo(false)
+    const session = await sessionWithRound(box)
+    const path = `${DIR}/${PENDING_FILE}`
+    const write = box.io.write
+    let failClaim = true
+    box.io.write = async (target, text) => {
+      if (target === path && failClaim) {
+        failClaim = false
+        throw new Error('EBUSY: resource busy or locked')
+      }
+      await write(target, text)
+    }
+    box.files.set(path, JSON.stringify(pendingOfRound([{}])))
+
+    const first = await session.mergeBackfill()
+    expect(first.added).toEqual([1])
+    expect(session.unsaved()).not.toContain(PENDING_FILE)
+    // The note-taker writes the next round's records before any merge reads them.
+    const newer = JSON.stringify(pendingOfRound([{ text: '表单也改好了' }]))
+    box.files.set(path, newer)
+    await session.flush()
+
+    expect(box.files.get(path)).toBe(newer)
+    const second = await session.mergeBackfill()
+    expect(second.added).toEqual([2])
+  })
+
   test('a pending file that is not this code\'s shape books nothing', async () => {
     const box = makeIo()
     const session = await sessionWithRound(box)

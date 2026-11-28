@@ -497,20 +497,27 @@ const printHuman = (cats, opts, deletedByCat) => {
   let totalBytes = 0
   let totalSkipped = 0
   let totalDeleted = 0
+  let totalDeletedBytes = 0
   for (const cat of cats) {
     const bytes = cat.candidates.reduce((sum, c) => sum + c.bytes, 0)
+    // With --apply, report what applyCategory actually removed, not the plan.
+    const done = deletedByCat ? deletedByCat.get(cat.name) || [] : []
+    const doneBytes = done.reduce((sum, c) => sum + c.bytes, 0)
     totalItems += cat.candidates.length
     totalBytes += bytes
     totalSkipped += cat.skipped.length
-    if (deletedByCat) totalDeleted += deletedByCat.get(cat.name) || 0
+    totalDeleted += done.length
+    totalDeletedBytes += doneBytes
     console.log('')
     console.log(cat.name + '  (' + cat.root + ')')
     if (cat.missing) {
       console.log('  data root does not exist, nothing to do')
       continue
     }
-    console.log('  ' + (opts.apply ? 'deleted ' : 'would delete ') + cat.candidates.length +
-                ' item(s), ' + mb(bytes) + ' MB; skipped ' + cat.skipped.length +
+    console.log('  ' + (opts.apply
+      ? 'deleted ' + done.length + ' of ' + cat.candidates.length + ' item(s), ' + mb(doneBytes)
+      : 'would delete ' + cat.candidates.length + ' item(s), ' + mb(bytes)) +
+                ' MB; skipped ' + cat.skipped.length +
                 (cat.protectedCount ? '; protected ' + cat.protectedCount + ' entry(ies) not considered' : ''))
     for (const item of cat.candidates.slice(0, LIST_LIMIT)) {
       console.log('    - ' + item.path + '  (' + item.kind + ', ' + mb(item.bytes) + ' MB, newest ' + when(item.newest) + ')')
@@ -521,7 +528,7 @@ const printHuman = (cats, opts, deletedByCat) => {
     if (cat.skipped.length > shown.length) console.log('    ... and ' + (cat.skipped.length - shown.length) + ' more skipped')
   }
   console.log('')
-  if (opts.apply) console.log('deleted ' + totalDeleted + ' of ' + totalItems + ' item(s), ' + mb(totalBytes) + ' MB total')
+  if (opts.apply) console.log('deleted ' + totalDeleted + ' of ' + totalItems + ' item(s), ' + mb(totalDeletedBytes) + ' MB total')
   else console.log('total: ' + totalItems + ' item(s), ' + mb(totalBytes) + ' MB would be deleted; ' +
                    totalSkipped + ' skipped (unidentified / running / links / protected)')
   if (opts.apply && !opts.json) {
@@ -560,7 +567,7 @@ const main = () => {
   let deletedByCat = null
   if (opts.apply) {
     deletedByCat = new Map()
-    for (const cat of cats) deletedByCat.set(cat.name, applyCategory(cat).length)
+    for (const cat of cats) deletedByCat.set(cat.name, applyCategory(cat))
   }
 
   if (opts.json) {
@@ -581,7 +588,8 @@ const main = () => {
         missing: !!cat.missing,
         wouldDelete: cat.candidates.length,
         bytes: cat.candidates.reduce((sum, c) => sum + c.bytes, 0),
-        deleted: deletedByCat ? deletedByCat.get(cat.name) || 0 : 0,
+        deleted: deletedByCat ? (deletedByCat.get(cat.name) || []).length : 0,
+        deletedBytes: deletedByCat ? (deletedByCat.get(cat.name) || []).reduce((sum, c) => sum + c.bytes, 0) : 0,
         candidates: cat.candidates,
         skipped: cat.skipped,
         protectedEntries: cat.protectedCount,

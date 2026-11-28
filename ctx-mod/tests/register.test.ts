@@ -33,8 +33,14 @@ type World = {
   /** How often core's own compaction ran. */
   coreCompactions: number
   logs: string[]
-  /** The fill `$.session.usage()` reports; none until a test sets it. */
-  usage: { tokens: number | undefined }
+  /**
+   * The fill `$.session.usage()` reports; none until a test sets it. `window` is the
+   * model's context window, `threshold` the auto-compaction threshold the summary
+   * breakdown carries, and `failBreakdowns` how many breakdown reads still throw.
+   */
+  usage: { tokens: number | undefined; window?: number; threshold?: number; failBreakdowns?: number }
+  /** What the mod put on the status line, in order. */
+  statuses: (string | undefined)[]
   /** Whether the bottom's `command.run` then raises a `manual` compaction, as the engine would. */
   compactsOnRun: boolean
   /** What that compaction answered with. */
@@ -144,6 +150,7 @@ const world = (
     coreCompactions: 0,
     logs: [],
     usage: { tokens: undefined },
+    statuses: [],
     compactsOnRun: false,
     answered: undefined,
     sessionId: id,
@@ -204,16 +211,33 @@ const world = (
   on('session.id', () => ({ value: w.sessionId }))
   on('session.cwd', () => ({ value: w.cwd }))
   on('session.messages', () => ({ value: w.messages }) as never)
-  on('session.usage', () => ({
-    value: {
-      startedAt: 0,
-      context: {
-        window: 1_000_000,
-        ...(w.usage.tokens === undefined ? {} : { tokens: w.usage.tokens }),
+  on('session.usage', (_$, e) => {
+    const wantsBreakdown = (e as { breakdown?: unknown }).breakdown !== undefined
+    if (wantsBreakdown && (w.usage.failBreakdowns ?? 0) > 0) {
+      w.usage.failBreakdowns = (w.usage.failBreakdowns ?? 0) - 1
+      throw new Error('usage failed')
+    }
+
+    return {
+      value: {
+        startedAt: 0,
+        context: {
+          window: w.usage.window ?? 1_000_000,
+          ...(w.usage.tokens === undefined ? {} : { tokens: w.usage.tokens }),
+          ...(wantsBreakdown && w.usage.threshold !== undefined
+            ? { breakdown: { autoCompactThreshold: w.usage.threshold } }
+            : {}),
+        },
+        rateLimits: [],
       },
-      rateLimits: [],
-    },
-  }))
+    } as never
+  })
+  on('ui.status', (_$, e) => {
+    w.statuses.push(e.text)
+
+    return { value: undefined }
+  })
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
   on('agent.list', () => ({ value: w.agents }) as never)
   on('agent.spawn', () => w.spawnAnswer as never)
   on('tool.register', (_$, e) => {
@@ -3119,4 +3143,143 @@ test('three fills out of order arm with the defaults and leave one log line', { 
 
   expect(w.logs.filter(line => line.includes('ctx-mod: config:')).length).toBe(1)
   expect(await runCommand($)).not.toContain('配置：')
+})
+
+/** How the engine stamps what this mod submitted. */
+const OURS = { kind: 'plugin', name: 'ctx-mod' }
+const OURS_AS_USER = { kind: 'plugin', name: 'ctx-mod', asUser: true }
+
+test('a held message whose attachment was lost does not turn the mod’s own note into a decision', async ($, on) => {
+  const w = world(on, 's-note-decision', { CTX_MOD: '1' })
+  await boot($)
+  await goCold($, w)
+  expect(isDropped(await sayWithImage($, '帮我看看这个报错'))).toBe(true)
+  await w.clock.advance(300)
+  await w.clock.settle()
+  expect(w.resubmits).toHaveLength(1)
+  expect(w.resubmits[0]).toContain('不要猜测附件里是什么')
+  // The engine stores the re-submission as the person's own row, note and all.
+  await promptFrom($, w.resubmits[0] ?? '', 'row-again', OURS_AS_USER)
+  await personRequest($, '以后一律用 pnpm。', 'person-2')
+
+  const handoff = await handoffOf($)
+  const decided = handoff.slice(handoff.indexOf('## 用户已定决策'))
+  expect(decided).toContain('以后一律用 pnpm。')
+  expect(decided).not.toContain('不要猜测附件里是什么')
+  expect(decided).not.toContain('无法保留')
+})
+
+for (const origin of [{ kind: 'unclassified' }, { kind: 'coordinator' }]) {
+  test(`a coordinator’s hand-off held on a cold cache (${origin.kind}) is still a hand-off once it goes back in`, async ($, on) => {
+    const w = world(on, `s-held-relay-${origin.kind}`, { CTX_MOD: '1' })
+    await boot($)
+    await goCold($, w)
+    expect(isDropped(await $.prompt.submit({ text: SPAWN, wait: false, origin } as never))).toBe(true)
+    await w.clock.advance(300)
+    await w.clock.settle()
+    expect(w.resubmits).toHaveLength(1)
+    expect(w.resubmits[0]).toContain('不是用户本人的话')
+    // The engine stores the framed re-submission under this plugin's name.
+    await promptFrom($, w.resubmits[0] ?? '', 'row-relay', OURS)
+    await w.clock.settle()
+
+    const shard = historyText(w, 1)
+    expect(shard).toContain(`"origin":"${origin.kind}"`)
+    expect(shard).not.toContain('换窗口前收到的')
+    expect(shard).not.toContain('"origin":"plugin"')
+    const named = await callTool(
+      $,
+      ledger({ tool_use_id: 'l-held-relay', task_id: 'cleanup', title: '清理', status: 'in_progress', text: '盘点中', next_step: '列清单', request_ref: 2 }),
+    )
+    expect(named.isError).not.toBe(true)
+    const handoff = await handoffOf($)
+    expect(handoff).toContain('## 派发来的任务')
+    expect(handoff).toContain('先盘点可清理的东西')
+  })
+}
+
+test('a framed re-submission the engine dropped leaves nothing to match a later row of the mod’s', async ($, on) => {
+  const w = world(on, 's-held-relay-drop', { CTX_MOD: '1' })
+  w.resubmit = 'drop'
+  await boot($)
+  await goCold($, w)
+  expect(isDropped(await $.prompt.submit({ text: SPAWN, wait: false, origin: { kind: 'coordinator' } } as never))).toBe(true)
+  await w.clock.advance(300)
+  await w.clock.settle()
+  expect(w.resubmits).toHaveLength(1)
+  await promptFrom($, w.resubmits[0] ?? '', 'row-late', OURS)
+  await w.clock.settle()
+  expect(historyText(w, 1)).toContain('"origin":"plugin"')
+})
+
+test('a slash command typed while the cache is cold is not held: it runs as the command it is', async ($, on) => {
+  const w = world(on, 's-cold-command', { CTX_MOD: '1' })
+  await boot($)
+  await goCold($, w)
+  const result = await $.prompt.submit({
+    text: '/code-review high',
+    wait: false,
+    origin: { kind: 'composer' },
+    command: { name: 'code-review', args: 'high' },
+  } as never)
+  expect(isDropped(result)).toBe(false)
+  expect(heldLeft(w)).toEqual([])
+  await w.clock.advance(300)
+  await w.clock.settle()
+  expect(w.runs).toEqual([])
+  expect(w.resubmits).toEqual([])
+})
+
+test('armed, an automatic compaction core summarizes that overtakes a granted switch still prompts to go on', async ($, on) => {
+  const w = world(on, 's-overtake-core', { CTX_MOD: '1' })
+  w.usage.tokens = 350_000
+  await boot($)
+  await armedWithFreshLedger($, '先看一眼上下文')
+  const approved = await callTool($, { tool: 'mcp__ctx-mod__context', tool_use_id: 'ctx-1', action: 'new' })
+  expect(textOf(approved)).toContain('已批准')
+  // A write fails in the same step, so the engine's own compaction goes to core for a summary.
+  w.failWrites = true
+  await callTool($, { tool: 'Read', tool_use_id: 'tu-same', file_path: '/work/a.ts' })
+  await toolResult($, 'tu-same', 'row-same', 'contents')
+  const messages = messagesOf(await compact($, 'auto'))
+  expect(w.coreCompactions).toBe(1)
+  expect(messages[0]?.text).toBe('a summary')
+  w.failWrites = false
+
+  await endTurn($, 'answer')
+  // The window is switched already: no second compaction, and the turn's end asks to go on.
+  expect(w.runs).not.toContain('compact')
+  expect(w.resubmits.filter(text => text.startsWith('ctx-mod：已换到新的上下文窗口'))).toHaveLength(1)
+})
+
+/** The engine measures the session, as it does after each request. */
+const measure = async ($: Engine, tokens: number, window: number): Promise<void> => {
+  await $.session.measure({ context: { tokens, window, percent: 0 }, rateLimits: [], changed: [] } as never)
+}
+
+test('armed, the status line reads the compaction limit again when the model’s window changes', async ($, on) => {
+  const w = world(on, 's-limit-window', { CTX_MOD: '1' })
+  w.usage.window = 1_000_000
+  w.usage.threshold = 967_000
+  await boot($)
+  await measure($, 100_000, 1_000_000)
+  expect(w.statuses.at(-1)).toContain('100k/967k')
+
+  // `/model` to a 200k model: the engine compacts at about 167k now.
+  w.usage.window = 200_000
+  w.usage.threshold = 167_000
+  await measure($, 100_000, 200_000)
+  expect(w.statuses.at(-1)).toContain('100k/167k')
+})
+
+test('armed, a failed first read of the compaction limit is tried again, not kept for the session', async ($, on) => {
+  const w = world(on, 's-limit-retry', { CTX_MOD: '1' })
+  w.usage.threshold = 500_000
+  await boot($)
+  w.usage.failBreakdowns = 1
+  const before = w.statuses.length
+  await measure($, 100_000, 1_000_000)
+  expect(w.statuses.slice(before).filter(text => text !== undefined && text.includes('/500k'))).toEqual([])
+  await measure($, 100_000, 1_000_000)
+  expect(w.statuses.at(-1)).toContain('100k/500k')
 })

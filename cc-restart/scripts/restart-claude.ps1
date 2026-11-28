@@ -183,6 +183,34 @@ function Read-Marker {
   return @($parsed)
 }
 
+function Set-RestartStamp {
+  # session.start also runs on a reload or a worker respawn inside the old
+  # process; the hook only wakes a session whose entry carries restartedAt,
+  # written here once the desktop has been stopped. Same lock as -Consume.
+  if (-not (Test-Path -LiteralPath $PendingPath)) { return }
+  $mutex = New-Object System.Threading.Mutex($false, 'Local\cc-restart-pending')
+  $taken = $false
+  try {
+    try { $taken = $mutex.WaitOne(5000) } catch { $taken = $false }
+    # Read-Marker also emits its log line on an unreadable marker: never write that back.
+    $all = @(Read-Marker)
+    $items = @($all | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] -and $_.sessionId })
+    if ($items.Count -eq 0 -or $items.Count -ne $all.Count) { return }
+    $stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    foreach ($item in $items) { $item | Add-Member -NotePropertyName restartedAt -NotePropertyValue $stamp -Force }
+    $json = ConvertTo-Json -InputObject $items -Depth 8
+    $tmp = $PendingPath + ".tmp-" + $PID
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $PendingPath -Force
+    Write-Log "stamped $($items.Count) pending entry(ies) restartedAt=$stamp"
+  } catch {
+    Write-Log "could not stamp pending entries: $($_.Exception.Message)"
+  } finally {
+    if ($taken) { try { [void]$mutex.ReleaseMutex() } catch { } }
+    $mutex.Dispose()
+  }
+}
+
 function Get-StartTarget {
   param([string]$ExePath)
   try {
@@ -279,11 +307,16 @@ if ($Consume) {
   try {
     try { $taken = $mutex.WaitOne(5000) } catch { $taken = $false }
     if ($SessionId -and (Test-Path -LiteralPath $PendingPath)) {
-      $items = @(Read-Marker)
+      # Read-Marker also emits its log line on an unreadable marker: never write that back.
+      $all = @(Read-Marker)
+      $items = @($all | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] -and $_.sessionId })
       $kept = @($items | Where-Object { [string]$_.sessionId -ne $SessionId })
       $remaining = $kept.Count
       $removed = $kept.Count -lt $items.Count
-      if ($kept.Count -eq 0) {
+      if ($items.Count -ne $all.Count) {
+        $removed = $false
+        $remaining = $items.Count
+      } elseif ($kept.Count -eq 0) {
         Remove-Item -LiteralPath $PendingPath -Force -ErrorAction SilentlyContinue
       } else {
         $json = ConvertTo-Json -InputObject $kept -Depth 8
@@ -305,8 +338,10 @@ if ($Detach) {
   $self = $PSCommandPath
   $powershell = (Get-Process -Id $PID).Path
   $quote = { param($s) '"' + $s + '"' }
-  $command = '{0} -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File {1} -PendingPath {2} -LogPath {3} -DelaySeconds {4}' -f (& $quote $powershell), (& $quote $self), (& $quote $PendingPath), (& $quote $LogPath), $DelaySeconds
-  if ($NoResume) { $command += ' -NoResume' }
+  # One quoted argument line for both branches, so the fallback keeps -NoResume and paths with spaces.
+  $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File {0} -PendingPath {1} -LogPath {2} -DelaySeconds {3}' -f (& $quote $self), (& $quote $PendingPath), (& $quote $LogPath), $DelaySeconds
+  if ($NoResume) { $arguments += ' -NoResume' }
+  $command = (& $quote $powershell) + ' ' + $arguments
   try {
     $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command }
     if ($result.ReturnValue -eq 0) {
@@ -317,9 +352,15 @@ if ($Detach) {
   } catch {
     Write-Log "WMI create threw: $($_.Exception.Message); falling back to Start-Process"
   }
-  Start-Process -FilePath $powershell -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $self, '-PendingPath', $PendingPath, '-LogPath', $LogPath, '-DelaySeconds', $DelaySeconds) -WindowStyle Hidden
-  Write-Log 'detached worker started by Start-Process'
-  exit 0
+  # A single string is passed through as the command line; an array would be joined unquoted.
+  try {
+    $started = Start-Process -FilePath $powershell -ArgumentList $arguments -WindowStyle Hidden -PassThru -ErrorAction Stop
+    Write-Log "detached worker started by Start-Process: pid=$($started.Id)"
+    exit 0
+  } catch {
+    Write-Log "Start-Process failed: $($_.Exception.Message)"
+    exit 1
+  }
 }
 
 # ---------------------------------------------------------------- main worker
@@ -395,6 +436,8 @@ while ((Get-Date) -lt $deadline) {
 $left = @(Get-DesktopProcesses)
 if ($left.Count -gt 0) { Write-Log "warning: $($left.Count) desktop process(es) still alive" }
 else { Write-Log "desktop stopped ($stopped main process(es) signalled)" }
+if (@(Get-MainProcesses -Processes $left).Count -eq 0) { Set-RestartStamp }
+else { Write-Log 'desktop main process survived; pending entries not stamped' }
 
 Start-Sleep -Milliseconds 800
 
@@ -422,7 +465,8 @@ if (-not $initiator -and $entries.Count -gt 0) { $initiator = $entries[0] }
 if ($initiator -and $initiator.sessionId -and -not $NoResume) {
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $age = $now - [int64]$initiator.ts
-  if ($age -gt $MarkerMaxAgeMs) {
+  # ts is written at the call; the restart only starts DelaySeconds later.
+  if ($age -gt ($MarkerMaxAgeMs + [int64]$DelaySeconds * 1000)) {
     Write-Log "initiator $($initiator.sessionId) is stale (age=$age ms); not resuming"
   } else {
     [void](Resume-Session -Id ([string]$initiator.sessionId))

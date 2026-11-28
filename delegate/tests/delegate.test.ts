@@ -656,7 +656,8 @@ const jobSetup = (
   on: never,
   reply: Record<string, unknown>,
   opts: { files?: Files; alive?: number[]; git?: string; mtimes?: Record<string, number>; dropSubmit?: boolean
-  hangSubmit?: boolean; submit?: (text: string) => unknown; run?: () => unknown } = {},
+  hangSubmit?: boolean; submit?: (text: string) => unknown; run?: () => unknown
+  onSet?: (key: string, value: unknown) => unknown } = {},
 ) => {
   const store = new Map<string, unknown>([
     ['cfg', normalize(undefined)],
@@ -668,14 +669,16 @@ const jobSetup = (
   const submitted: string[] = []
   const registered: string[] = []
   const killed: string[] = []
+  const gits: string[][] = []
   const o = on as (name: string, fn: (_$: unknown, e: never) => unknown) => void
 
   o('session.start', (_$, e: { cwd: string }) => ({ cwd: e.cwd }))
   o('session.cwd', () => ({ value: '/work' }))
   o('tool.call', () => ({ deny: 'no such tool' }))
   o('store.get', (_$, e: { key: string }) => ({ value: store.get(e.key) }))
-  o('store.set', (_$, e: { key: string; value: unknown }) => {
+  o('store.set', async (_$, e: { key: string; value: unknown }) => {
     store.set(e.key, e.value)
+    if (opts.onSet !== undefined) await opts.onSet(e.key, e.value)
     return { value: undefined }
   })
   o('store.keys', () => ({ value: [...store.keys()] }))
@@ -740,6 +743,7 @@ const jobSetup = (
       }
     }
     if (argv[0] === 'git' && opts.git !== undefined) {
+      gits.push(argv)
       return { value: { exitCode: 0, stdout: opts.git, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (argv[0] === 'taskkill') {
@@ -766,7 +770,7 @@ const jobSetup = (
     }
   })
 
-  return { store, runs, seen, files, submitted, registered, killed, alive }
+  return { store, runs, seen, files, submitted, registered, killed, alive, gits }
 }
 
 const jobCall = ($: never, tool: string, args: Record<string, unknown>) =>
@@ -1319,7 +1323,8 @@ describe('job records', () => {
     expect(normalizeReadPaths([' C:/a/ ', 'c:/A', '', 'D:\\b\\', 7, null])).toEqual(['C:/a', 'D:\\b'])
     expect(normalizeReadPaths('C:/a')).toEqual([])
     expect(normalizeReadPaths(undefined)).toEqual([])
-    expect(normalizeReadPaths(['C:/'])).toEqual(['C:'])
+    // 盘符根保留成 C:/：光一个 'C:' 不是绝对路径，ptc-run 会把它丢掉。
+    expect(normalizeReadPaths(['C:/'])).toEqual(['C:/'])
     const rec = normalizeRecord({ tier: 'pro', at: 5, readPaths: ['C:/ext/'] }, 'fg-2')
     expect(rec?.readPaths).toEqual(['C:/ext'])
     expect(normalizeRecord({ tier: 'pro', at: 5, readPaths: [] }, 'fg-3')).not.toHaveProperty('readPaths')
@@ -1362,6 +1367,9 @@ describe('job records', () => {
     expect(out).toContain('已中断')
     expect(out).toContain('fix the parser')
     expect(out).toContain('resume "sid-1"')
+    // 没有 agent id 的中断作业：按作业 id resume 会被拒，不能再提示。
+    const noAgent = normalizeRecord({ ...rec, jobId: 'bg-2', sessionId: null }, 'bg-2') as JobRecord
+    expect(formatList([noAgent], { now, limit: 10, filter: '', live: {} })).not.toContain('接着做：resume')
     expect(spanOf(120_000)).toBe('2 分 0 秒')
     expect(formatStatus(undefined, undefined, [], undefined, now)).toContain('没有这条作业')
   })
@@ -1685,7 +1693,7 @@ describe('gpt quota', () => {
 
 // Exercise the mounted tree: invalid Button children or Select props fail here.
 describe('CPA settings and transactional migration', () => {
-  const wire = (on: never, legacy: boolean, fail: boolean) => {
+  const wire = (on: never, legacy: boolean, fail: boolean, keepalive: Record<string, unknown> = { enabled: true, sessions: 0, replaysToday: 0, costToday: 0, intervalMinutes: 8, minTokens: 0, maxHours: 0 }, failProviders = false) => {
     const raw = legacy ? { ...SEED, providers: [{ id: 'command', name: 'Command Code', url: 'https://example.test/v1/chat/completions', key: 'migration-test-secret' }] } : normalize(undefined)
     const store = new Map<string, unknown>([['cfg', raw]])
     let groups = [{ id: 'command', name: 'command', prefix: 'command', protocol: 'chat', baseUrl: 'https://example.test/v1', keyMask: '已设置（••••）', models: ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro', 'keep-existing'] }]
@@ -1703,9 +1711,14 @@ describe('CPA settings and transactional migration', () => {
       const command = e.argv[2]
       calls.push({ command, input, argv: e.argv })
       let result: Record<string, unknown> = { ok: true }
-      if (command === 'providers') result.providers = groups
+      if (command === 'providers') {
+        if (failProviders) result = { ok: false, error: 'simulated providers failure' }
+        else result.providers = groups
+      }
       if (command === 'gpt-accounts') result.accounts = []
       if (command === 'fetch-models') result.models = ['new-one', 'new-two']
+      if (command === '--status') Object.assign(result, keepalive)
+      if (command === 'gpt-login-start') { result.url = 'https://auth.example.test/oauth/authorize?response_type=code&client_id=c%20x&state=s1'; result.state = 's1' }
       if (command === 'save') {
         if (fail) result = { ok: false, error: 'simulated CPA failure' }
         else groups = groups.map(g => g.id === input.id ? { ...g, models: input.models as string[] } : g)
@@ -1755,6 +1768,219 @@ describe('CPA settings and transactional migration', () => {
     expect(t.calls.filter(c => c.command === 'delete')).toHaveLength(1)
     expect(normalize(t.store.get('cfg')).slots.flash).toBeNull()
     await ui.unmount()
+  })
+  test('pane loads providers and accounts once on first draw, not on every redraw', { timeoutMs: 20000 }, async ($, on) => {
+    // 绘制里写 state 会被拒：以前每次重绘都跑一遍 providers，账号列表从不自动加载。
+    const t = wire(on as never, false, false)
+    const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+    await ui.select({ key: 'flash-effort', value: 'xhigh' })
+    await ui.press({ key: 'section-providers' })
+    expect(t.calls.filter(c => c.command === 'providers')).toHaveLength(1)
+    expect(t.calls.filter(c => c.command === 'gpt-accounts')).toHaveLength(1)
+    await ui.unmount()
+  })
+  for (const failProviders of [true, false]) {
+    test(`first pane draw ${failProviders ? 'with providers failing leaves cfg alone' : 'syncs provider names on the next tick'}`, { timeoutMs: 20000 }, async ($, on) => {
+      // 以前拉取失败也会排一次同步，用初始的空名单覆盖 cfg：flash/pro 档位被清空、自定义名称丢失。
+      const t = wire(on as never, false, false, undefined, failProviders)
+      const named = { ...normalize(undefined), providers: [{ id: 'command', name: 'My Command' }] }
+      t.store.set('cfg', named)
+      ;(on as (name: string, fn: () => unknown) => void)('clock.after', () => new Promise(r => setTimeout(() => r({ value: undefined }), 10)))
+      const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+      await new Promise(r => setTimeout(r, 150))
+      const cfg = normalize(t.store.get('cfg'))
+      expect(cfg.providers).toEqual([{ id: 'command', name: 'My Command' }])
+      expect(cfg.slots.flash).not.toBeNull()
+      expect(cfg.slots.pro).not.toBeNull()
+      expect(t.calls.filter(c => c.command === 'providers')).toHaveLength(1)
+      await ui.unmount()
+    })
+  }
+  test('first pane draw drops a provider CPA no longer has once the fetch succeeds', { timeoutMs: 20000 }, async ($, on) => {
+    const t = wire(on as never, false, false)
+    t.store.set('cfg', { ...normalize(undefined), providers: [{ id: 'command', name: 'Command Code' }, { id: 'gone', name: 'Gone' }] })
+    ;(on as (name: string, fn: () => unknown) => void)('clock.after', () => new Promise(r => setTimeout(() => r({ value: undefined }), 10)))
+    const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+    await new Promise(r => setTimeout(r, 150))
+    expect(normalize(t.store.get('cfg')).providers).toEqual([{ id: 'command', name: 'Command Code' }])
+    await ui.unmount()
+  })
+  test('login opens the full URL without going through cmd',{ timeoutMs: 20000 }, async ($, on) => {
+    const t = wire(on as never, false, false)
+    const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+    await ui.press({ key: 'section-gpt' })
+    await ui.press({ key: 'login' })
+    const url = 'https://auth.example.test/oauth/authorize?response_type=code&client_id=c%20x&state=s1'
+    const open = t.calls.find(c => c.argv.includes(url))
+    expect(open?.argv).toEqual(['rundll32', 'url.dll,FileProtocolHandler', url])
+    expect(t.calls.some(c => c.argv[0] === 'cmd')).toBe(false)
+    await ui.unmount()
+  })
+  test('the GPT section still draws when keepalive --status says ok without the numbers', { timeoutMs: 20000 }, async ($, on) => {
+    // 以前 costToday 缺省时 toFixed 抛错，整个 GPT 区画不出来，之后的按钮全点不到。
+    const t = wire(on as never, false, false, {})
+    const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+    await ui.press({ key: 'section-gpt' })
+    expect(t.calls.some(c => c.command === '--status')).toBe(true)
+    await ui.press({ key: 'accounts' })
+    expect(t.calls.filter(c => c.command === 'gpt-accounts').length).toBeGreaterThanOrEqual(2)
+    await ui.unmount()
+  })
+})
+
+// ---- 按 agent id 操作作业、resume 传作业 id、子目录里的改动摘要 -------------------
+
+describe('job ids and agent ids', () => {
+  const running = (t: ReturnType<typeof jobSetup>, id: string, status: Record<string, unknown>) => {
+    const rec = jobOf(t.store, id)
+    t.store.set(jobKey(id), { ...rec, status: 'running', endedAt: undefined, turns: undefined })
+    t.files.set(`${ROOT}/${id}/status.json`, JSON.stringify({ jobId: id, phase: 'working', startedAt: rec.at, updatedAt: Date.now(), ...status }))
+  }
+
+  test('delegate_cancel / send / status given the agent id act on the job directory', { timeoutMs: 15_000 }, async ($, on) => {
+    const t = jobSetup(on as never, { ok: true, text: 'x', sessionId: 'sid-ag', turns: 1, ms: 5 }, { files: new Map(), alive: [6161] })
+    await startSession($ as never)
+    await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'long one' })
+    const id = String(t.runs[0]?.jobId)
+    running(t, id, { pid: 6161, stream: true, lastText: 'halfway there' })
+    const st = text(await jobCall($ as never, 'mcp__delegate__delegate_status', { id: 'sid-ag' }))
+    expect(st).toContain('halfway there')
+    const sent = text(await jobCall($ as never, 'mcp__delegate__delegate_send', { id: 'sid-ag', message: 'also this' }))
+    expect(sent).toContain(`delegate_status(\\"${id}\\")`)
+    expect([...t.files.keys()].filter(k => k.startsWith(`${ROOT}/${id}/inbox/`))).toHaveLength(1)
+    expect([...t.files.keys()].some(k => k.startsWith(`${ROOT}/sid-ag/`))).toBe(false)
+    // runner 收到取消标记后自己收尾。
+    t.alive.delete(6161)
+    const out = text(await jobCall($ as never, 'mcp__delegate__delegate_cancel', { id: 'sid-ag' }))
+    expect(t.files.has(`${ROOT}/${id}/cancel`)).toBe(true)
+    expect(t.files.has(`${ROOT}/sid-ag/cancel`)).toBe(false)
+    expect(out).toContain(`delegate ${id} 已取消`)
+  })
+
+  test('delegate_send refuses once the runner has closed its input, whatever the phase', { timeoutMs: 10_000 }, async ($, on) => {
+    const t = jobSetup(on as never, { ok: true, text: 'x', sessionId: 'sid-cl', turns: 1, ms: 5 }, { files: new Map() })
+    await startSession($ as never)
+    await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'closing' })
+    const id = String(t.runs[0]?.jobId)
+    running(t, id, { pid: 6162, stream: true, inputClosed: true })
+    const out = await jobCall($ as never, 'mcp__delegate__delegate_send', { id, message: 'too late' })
+    expect(text(out)).toContain('isError')
+    expect(text(out)).toContain('resume sid-cl')
+    expect([...t.files.keys()].some(k => k.startsWith(`${ROOT}/${id}/inbox/`))).toBe(false)
+  })
+
+  for (const ok of [false, true]) {
+    test(`messages that arrived after stdin closed get their own line (${ok ? 'success' : 'failure'})`, { timeoutMs: 10_000 }, async ($, on) => {
+      const runnerLine = '⚠ 有 1 条插话在作业收尾时才到、没送进去：check the parser；要它处理就用 resume 重发'
+      const reply = ok
+        // 成功分支：正文超长被截断时，runner 附在末尾的那行会一起被截掉。
+        ? { ok: true, text: `${'x'.repeat(25_000)}\n${runnerLine}`, sessionId: 'sid-u', turns: 1, ms: 5, undelivered: ['check the parser'] }
+        : { ok: false, error: 'boom', text: `partial\n${runnerLine}`, sessionId: 'sid-u', turns: 1, ms: 5, undelivered: ['check the parser'] }
+      jobSetup(on as never, reply, { files: new Map() })
+      await startSession($ as never)
+      const out = text(await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'late send' }))
+      expect(out.split('check the parser')).toHaveLength(2) // 恰好出现一次
+      expect(out).toContain('没送进去')
+    })
+  }
+
+  test('resume given a job id hands the runner that job\'s agent id',{ timeoutMs: 10_000 }, async ($, on) => {
+    const t = jobSetup(on as never, { ok: true, text: 'x', turns: 1, ms: 5 }, { files: new Map() })
+    const base = { tier: 'flash', model: 'command/deepseek/deepseek-v4.1-flash', cwd: '/work', mode: 'read', ptc: 'only', background: false, status: 'done', at: Date.now() - 60_000, summary: 'old' }
+    t.store.set('job:fg-old', { ...base, jobId: 'fg-old', sessionId: 'sid-old' })
+    t.store.set('job:fg-none', { ...base, jobId: 'fg-none', sessionId: null })
+    await startSession($ as never)
+    await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'continue', resume: 'fg-old' })
+    expect(t.runs[0]).toMatchObject({ resume: 'sid-old' })
+    const id = String(t.runs[0]?.jobId)
+    expect(jobOf(t.store, id).sessionId).toBe('sid-old')
+    expect(t.store.has('agent:fg-old')).toBe(false)
+    const none = text(await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'continue', resume: 'fg-none' }))
+    expect(none).toContain('无法 resume')
+    expect(t.runs).toHaveLength(1)
+  })
+
+  test('the change summary asks git for paths relative to a cwd below the repo root', { timeoutMs: 10_000 }, async ($, on) => {
+    const t = jobSetup(on as never, { ok: true, text: 'x' }, { files: new Map(), git: ' M new.rs\n M old.rs\n', mtimes: { '/work/sub/old.rs': 1, '/work/sub/new.rs': Date.now() } })
+    ;(on as (name: string, fn: () => unknown) => void)('session.id', () => ({ value: 'sess-me' }))
+    t.store.set('job:fg-sub', {
+      owner: 'sess-me', jobId: 'fg-sub', sessionId: 'sid-sub', tier: 'gpt', model: 'gpt-6.2-sol', cwd: '/work/sub', mode: 'work', ptc: 'only',
+      background: false, status: 'failed', at: Date.now() - 60_000, summary: 'sub', notified: false,
+      error: 'delegate: $.process.spawn(node) aborted',
+    })
+    await startSession($ as never)
+    // --porcelain 的路径总是相对仓库根；要 relativePaths 的 --short，路径才能直接拼在 cwd 上。
+    expect(t.gits[0]).toContain('status.relativePaths=true')
+    expect(t.gits[0]).toContain('--short')
+    expect(t.gits[0]).not.toContain('--porcelain')
+    expect(t.submitted[0]).toContain('new.rs')
+    expect(t.submitted[0]).not.toContain('old.rs')
+  })
+
+  test('a branch header from status.branch is not counted as a changed file', { timeoutMs: 10_000 }, async ($, on) => {
+    const t = jobSetup(on as never, { ok: true, text: 'x' }, { files: new Map(), git: '## master...origin/master\n M old.rs\n', mtimes: { '/work/old.rs': 1 } })
+    ;(on as (name: string, fn: () => unknown) => void)('session.id', () => ({ value: 'sess-me' }))
+    t.store.set('job:fg-br', {
+      owner: 'sess-me', jobId: 'fg-br', sessionId: 'sid-br', tier: 'gpt', model: 'gpt-6.2-sol', cwd: '/work', mode: 'work', ptc: 'only',
+      background: false, status: 'failed', at: Date.now() - 60_000, summary: 'br', notified: false,
+      error: 'delegate: $.process.spawn(node) aborted',
+    })
+    await startSession($ as never)
+    expect(t.gits[0]).toContain('status.branch=false')
+    expect(t.submitted[0]).not.toContain('## master')
+    expect(t.submitted[0]).toContain('没有作业开始后改过的未提交文件')
+  })
+
+  test('a background job is announced once even if the timer sweeps while it is still settling',{ timeoutMs: 15_000 }, async ($, on) => {
+    const o = on as (name: string, fn: (_$: unknown, e: never) => unknown) => void
+    const waits: ((value: unknown) => void)[] = []
+    o('session.id', () => ({ value: 'sess-me' }))
+    o('clock.after', () => new Promise(() => undefined))
+    o('clock.every', () => new Promise(resolve => waits.push(resolve)))
+    const tick = async () => {
+      expect(waits.length).toBeGreaterThan(0)
+      waits.shift()?.({ value: undefined })
+      await settle()
+    }
+    const held: ((value: unknown) => void)[] = []
+    const finish = (i: number, sessionId: string, out: string) => held[i]?.({ value: {
+      exitCode: 0, stdout: JSON.stringify({ ok: true, text: out, sessionId, turns: 1, ms: 5 }) + '\n',
+      stderr: '', isStdoutTruncated: false, isStderrTruncated: false,
+    } })
+    let swept = false
+    const t = jobSetup(on as never, { ok: true, text: 'x' }, {
+      files: new Map(),
+      run: () => new Promise(resolve => held.push(resolve)),
+      // B 的 settle 存下 done、runBackground 还没置 notified=false 的那段时间里：
+      // A 跑完推高通知代数，计时器这一拍就会去补发。挂在 agent 索引那次写上：此时 B 的记录已存、列表缓存也已作废。
+      onSet: async (key, value) => {
+        if (swept || key !== 'agent:sid-b') return
+        const rec = jobOf(t.store, String(value))
+        if (rec.status !== 'done' || rec.notified !== undefined) return
+        swept = true
+        finish(0, 'sid-a', 'a done')
+        await settle()
+        await tick()
+      },
+    })
+    await startSession($ as never)
+    await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'job a', background: true })
+    await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'job b', background: true })
+    await settle()
+    expect(held).toHaveLength(2)
+    finish(1, 'sid-b', 'b done')
+    await settle()
+    await settle()
+    expect(swept).toBe(true)
+    await tick()
+    await tick()
+    await tick()
+    const [a, b] = t.runs.filter(r => typeof r.jobId === 'string').map(r => String(r.jobId))
+    expect(t.submitted.filter(s => s.includes(`后台任务 ${a} `))).toHaveLength(1)
+    // 以前这里有两条：巡检先补发一条裸文本，B 收尾时又写回 notified=false 再发一条完整的。
+    const bs = t.submitted.filter(s => s.includes(`后台任务 ${b} `))
+    expect(bs).toHaveLength(1)
+    expect(bs[0]).toContain('b done')
   })
 })
 

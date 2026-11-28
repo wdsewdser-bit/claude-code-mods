@@ -37,6 +37,7 @@ import { parseTranscript } from '../hooks/lib/parser.ts'
 import type { TranscriptRequest } from '../hooks/lib/parser.ts'
 import type { Ttl } from '../hooks/lib/pricing.ts'
 import { parseJsonl } from '../hooks/lib/report.ts'
+import { gapTtls } from './gap-ttl.ts'
 
 type Price = {
   input: number
@@ -262,13 +263,12 @@ for (const path of paths) {
     if (!Number.isFinite(gapMs) || gapMs <= 0) continue
     pairs += 1
 
-    let ttl = ttlOf(next, ttlMode)
-    if (ttl === null) ttl = knownTtl[index - 1] ?? knownTtl[index] ?? null
-    if (ttl === null && ttlMode === 'auto') {
-      ttl = '5m'
-      defaultedTtl += 1
-    }
-    if (ttl === null) continue
+    const nextTtl = ttlOf(next, ttlMode)
+    const { expiry: ttl, write: writeTtl, defaulted } = gapTtls(
+      ttlMode === 'auto' ? (knownTtl[index - 1] ?? null) : nextTtl,
+      nextTtl,
+    )
+    if (defaulted) defaultedTtl += 1
     if (gapMs <= TTL_MS[ttl]) continue
 
     const prefix =
@@ -299,7 +299,7 @@ for (const path of paths) {
     // (a longer TTL, or activity the main-thread view hides). Do not credit a
     // keepalive for a rebuild that did not happen.
     const survived = next.usage.cache_read_input_tokens > 0
-    const write = ttl === '5m' ? price.write5m : price.write1h
+    const write = writeTtl === '5m' ? price.write5m : price.write1h
     const saved =
       warm && !survived
         ? (next.usage.cache_creation_input_tokens * (write - price.read)) / 1_000_000
@@ -359,7 +359,7 @@ const assumptions = {
   prices: 'API-equivalent USD per million tokens; source platform.claude.com/docs/en/about-claude/pricing, read 2026-10-08',
   ttl:
     ttlMode === 'auto'
-      ? 'the last 5m/1h split the thread showed (mixed treated as 1h), else 5m'
+      ? 'expiry: the last 5m/1h split the thread showed up to the request before the gap; the rebuild is priced at the next request\'s own split (mixed treated as 1h); with neither, 5m'
       : ttlMode,
   ttlDefaultedGaps: defaultedTtl,
   keepalive5mSec: keepalive5m,

@@ -272,6 +272,16 @@ export type Overflow = { chars: number; parts: number; cuts?: number[] }
  */
 export const OWN_TOOL_PREFIX = 'mcp__ctx-mod__'
 
+/**
+ * How each note this mod puts under a held message it submits again begins. The notes
+ * are the mod's words, not the person's: the decision rules cut them off by these heads,
+ * and the notes are built from the same heads, so a rewording cannot split the two.
+ */
+export const MOD_NOTE_HEADS = {
+  images: '（用户原消息附了图片',
+  lost: '（附件提示：',
+} as const
+
 export type TaskStatus = 'in_progress' | 'done' | 'superseded' | 'blocked'
 
 /** Where the next edit of a task goes: a file and a short text found once in it. */

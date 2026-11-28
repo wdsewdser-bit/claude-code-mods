@@ -14,7 +14,8 @@ type Spec = { name: string; description?: string; inputSchema?: unknown }
 
 type World = {
   files: Map<string, string>
-  readable: Map<string, string>
+  /** Why every read of an existing file is refused (a file too large, locked or denied); empty: reads work. */
+  failReads: string
   tools: string[]
   specs: Spec[]
   logs: string[]
@@ -33,7 +34,7 @@ type World = {
 const world = (on: On, env: Readonly<Record<string, string>> = {}, id = 's1'): World => {
   const w: World = {
     files: new Map(),
-    readable: new Map(),
+    failReads: '',
     tools: [],
     specs: [],
     logs: [],
@@ -46,14 +47,16 @@ const world = (on: On, env: Readonly<Record<string, string>> = {}, id = 's1'): W
   mock.env(on, { USERPROFILE: HOME, ...env })
   on('fs.write', (_$, e) => {
     if (w.failWrites) return { deny: 'EIO: write failed' } as never
-    w.files.set(e.path, e.text)
+    // Stored by the forward-slash spelling: the engine may hand a Windows path either way.
+    w.files.set(e.path.replaceAll('\\', '/'), e.text)
 
     return { value: undefined }
   })
   on('fs.read', (_$, e) => {
-    const text = w.readable.get(e.path)
+    const text = w.files.get(e.path.replaceAll('\\', '/'))
+    if (text === undefined) return { deny: 'ENOENT: ' + e.path }
 
-    return text === undefined ? { deny: 'ENOENT: ' + e.path } : ({ value: text } as never)
+    return w.failReads !== '' ? { deny: w.failReads } : ({ value: text } as never)
   })
   on('session.id', () => ({ value: id }))
   on('ui.log', (_$, e) => {
@@ -452,6 +455,48 @@ test('a log that cannot be written does not break the request', { options: { ena
   await step($, 1)
   expect(w.efforts).toEqual(['medium', 'high'])
   expect(w.logs.some(line => line.includes('effort-auto: log'))).toBe(true)
+})
+
+test('a shared log path keeps the rows another session wrote meanwhile', { options: { enabled: true, logPath: 'D:/tmp/shared.jsonl' } }, async ($, on) => {
+  const w = world(on)
+  w.files.set('D:/tmp/shared.jsonl', '{"sessionId":"other","step":0}\n')
+  await boot($)
+  await startTurn($, 'turn-1')
+  await step($, 0)
+  // Another session appends between this session's two steps.
+  w.files.set('D:/tmp/shared.jsonl', `${w.files.get('D:/tmp/shared.jsonl')}{"sessionId":"other","step":1}`)
+  await step($, 1)
+  const rows = (w.files.get('D:/tmp/shared.jsonl') ?? '').split('\n').filter(line => line !== '').map(line => JSON.parse(line) as Record<string, unknown>)
+  expect(rows.map(row => `${String(row.sessionId)}:${String(row.step)}`)).toEqual(['other:0', 's1:0', 'other:1', 's1:1'])
+})
+
+test('a log that exists but cannot be read is not overwritten, and logging stops', { options: { enabled: true, logPath: 'D:/tmp/big.jsonl' } }, async ($, on) => {
+  const w = world(on)
+  w.files.set('D:/tmp/big.jsonl', '{"old":1}\n')
+  w.failReads = 'file is larger than 4 MiB'
+  await boot($)
+  await startTurn($, 'turn-1')
+  await step($, 0)
+  w.failReads = ''
+  await step($, 1)
+  expect(w.files.get('D:/tmp/big.jsonl')).toBe('{"old":1}\n')
+  expect(w.logs.some(line => line.includes('effort-auto: log') && line.includes('4 MiB'))).toBe(true)
+  expect(w.efforts).toEqual(['medium', 'low'])
+})
+
+test('subagent runs starting inside a long main turn do not push its state out', { options: { enabled: true } }, async ($, on) => {
+  const w = world(on)
+  await boot($)
+  await startTurn($, 'turn-1')
+  await step($, 0)
+  await callTool($, effortCall({ level: 'high', steps: 5 }))
+  await step($, 1)
+  for (let index = 0; index < 70; index += 1) {
+    await $.turn.start({ text: 'sub', turnId: `sub-${index}`, agentId: `a${index}` } as never)
+  }
+  await step($, 2)
+  expect(w.efforts).toEqual(['medium', 'high', 'high'])
+  expect(rowsOf(w)[2]?.raises).toBe(1)
 })
 
 test('a session not resting on low is left alone: no first-step medium, no raise, no reminder', async ($, on) => {

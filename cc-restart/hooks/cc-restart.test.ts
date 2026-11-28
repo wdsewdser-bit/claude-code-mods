@@ -6,7 +6,10 @@ import {
   STALE_AFTER_MS,
   buildPending,
   digestFromLines,
+  isFresh,
   judgeTranscript,
+  wakeTaskPlan,
+  wakeTaskRemainingMs,
   workingMessage,
 } from './register.ts'
 
@@ -112,12 +115,14 @@ function setup(on: Any) {
 }
 
 function entry(over: Record<string, unknown> = {}) {
+  const ts = Date.now()
   return {
     sessionId: 'session-a',
     cwd: 'D:/work',
     wake: true,
     message: 'mine',
-    ts: Date.now(),
+    ts,
+    restartedAt: ts,
     ...over,
   }
 }
@@ -164,6 +169,42 @@ test('没有标记文件：什么都不做', async ($, on) => {
   const s = setup(on)
   await start($)
   expect(s.texts).toHaveLength(0)
+})
+
+test('worker 还没打 restartedAt（重启前的 reload / respawn）：不提交，条目留着', async ($, on) => {
+  const s = setup(on)
+  s.files.set(MARKER, JSON.stringify([entry({ restartedAt: undefined })]))
+  await start($)
+  expect(s.texts).toHaveLength(0)
+  expect(s.consumed).toEqual([])
+  expect(JSON.parse(s.files.get(MARKER) ?? '[]')).toHaveLength(1)
+})
+
+test('没打 restartedAt 且已过期：不提交，条目被清掉', async ($, on) => {
+  const s = setup(on)
+  s.files.set(MARKER, JSON.stringify([entry({ ts: Date.now() - MAX_AGE_MS - 1000, restartedAt: undefined })]))
+  await start($)
+  expect(s.texts).toHaveLength(0)
+  expect(s.files.has(MARKER)).toBe(false)
+})
+
+test('restartedAt 早于本次调用（上一轮留下的）也不算已重启', async ($, on) => {
+  const s = setup(on)
+  const ts = Date.now()
+  s.files.set(MARKER, JSON.stringify([entry({ ts, restartedAt: ts - 5000 })]))
+  await start($)
+  expect(s.texts).toHaveLength(0)
+  expect(s.consumed).toEqual([])
+})
+
+test('新鲜度从等待结束算起：delaySeconds 长时 10 分钟后仍有效', () => {
+  const ts = 1_700_000_000_000
+  const base = { sessionId: 's', cwd: '', wake: true, message: '', ts }
+  expect(isFresh(base, ts + MAX_AGE_MS + 1000)).toBe(false)
+  expect(isFresh({ ...base, delaySeconds: 600 }, ts + MAX_AGE_MS + 1000)).toBe(true)
+  expect(isFresh({ ...base, delaySeconds: 600 }, ts + MAX_AGE_MS + 600_000 + 1)).toBe(false)
+  // A long delay does not widen the clock-skew window.
+  expect(isFresh({ ...base, delaySeconds: 600 }, ts)).toBe(true)
 })
 
 // ---- real transcript shapes (jsonl lines as the engine writes them) ----
@@ -342,6 +383,42 @@ test('真实格式：后台子代理有 agentId 但没有完成通知 → wake',
   expect(verdict.interrupted.map(item => item.type)).toEqual(['agent'])
   expect(verdict.interrupted.map(item => item.id)).toEqual(['toolu_01AaUeNmMgKovDDQr5hrjWWr'])
   expect(verdict.reason).toContain('toolu_01AaUeNmMgKovDDQr5hrjWWr')
+})
+
+const CRON_RESULT = 'Scheduled recurring job 3f2a9c1b (*/5 * * * *). Session-only (not written to disk, dies when Claude exits).'
+
+test('CronCreate 后用返回的 job id CronDelete → idle', () => {
+  const digest = digestFromLines([
+    assistantTool('toolu_c1', 'CronCreate', { cron: '*/5 * * * *', prompt: '看一眼', recurring: true }),
+    userResult('toolu_c1', CRON_RESULT),
+    assistantTool('toolu_c2', 'CronDelete', { id: '3f2a9c1b' }),
+    userResult('toolu_c2', 'Cancelled job 3f2a9c1b.'),
+    assistantText('done'),
+  ])
+  const verdict = judgeTranscript(digest)
+  expect(verdict.state).toBe('idle')
+  expect(verdict.interrupted).toEqual([])
+})
+
+test('CronCreate 没删 → 算中断；会话静默 40 分钟仍算，早于上次重启唤醒的不算', () => {
+  const lines = [
+    assistantTool('toolu_c1', 'CronCreate', { cron: '0 * * * *', prompt: '看一眼', recurring: true }),
+    userResult('toolu_c1', CRON_RESULT),
+    assistantText('done'),
+  ]
+  expect(judgeTranscript(digestFromLines(lines)).interrupted.map(item => item.type)).toEqual(['cron'])
+  // An hourly cron leaves its session quiet between fires; the restart still ends it.
+  const timestamp = '2026-11-10T05:00:00.000Z'
+  const silent = digestFromLines([...lines, JSON.stringify({ type: 'system', timestamp })])
+  const verdict = judgeTranscript(silent, Date.parse(timestamp) + 40 * 60 * 1000)
+  expect(verdict.state).toBe('working')
+  expect(verdict.interrupted.map(item => item.id)).toEqual(['toolu_c1'])
+  const restarted = digestFromLines([
+    ...lines,
+    wakeMessage('[cc-restart] Claude Code 已重启，请读账本，接着之前的任务继续'),
+    assistantText('继续。'),
+  ])
+  expect(judgeTranscript(restarted).state).toBe('idle')
 })
 
 test('回合未结束（api-request / 未完成的 tool_use）→ wake', () => {
@@ -552,9 +629,34 @@ test('restart_cc：计划文件已过期 → 丢掉旧计划，重新走第一�
   const result = await $.tool.call({ tool: 'mcp__cc-restart__restart_cc' as never, input: {} })
   const text = JSON.stringify(result)
   expect(text).toContain('create_scheduled_task')
-  expect(text).not.toContain(taskId)
+  // The task already built from the dropped plan must be deleted, or it fires while the desktop is open.
+  expect(text).toContain(`delete_scheduled_task 删掉 ${taskId}`)
   expect(s.files.get(MARKER)).toBeUndefined()
   expect(JSON.parse(s.files.get(WAKE_PLAN) ?? '{}').taskId).not.toBe(taskId)
+})
+
+test('唤醒任务的提前量随 delaySeconds 增长；默认延迟仍是旧格式 id', () => {
+  const now = 1_700_000_000_000
+  const short = wakeTaskPlan('local_x', now, 5)
+  expect(short.taskId).toBe(`cc-restart-wake-${now}`)
+  expect(wakeTaskRemainingMs(short.taskId, now)).toBe(45_000)
+  const long = wakeTaskPlan('local_x', now, 600)
+  expect(long.taskId).toBe(`cc-restart-wake-${now}-640`)
+  expect(wakeTaskRemainingMs(long.taskId, now + 1000)).toBe(639_000)
+})
+
+test('restart_cc：delaySeconds=60 时第一步后紧接第二步能真正重启', async ($, on) => {
+  const s = setup(on)
+  s.setDiscover(JSON.stringify([{ sessionId: 'session-a', pid: 9, transcript: '', localId: 'local_self', title: '我' }]))
+  await $.tool.call({ tool: 'mcp__cc-restart__restart_cc' as never, input: { delaySeconds: 60 } })
+  const plan = JSON.parse(s.files.get(WAKE_PLAN) ?? 'null')
+  expect(plan.taskId).toMatch(/^cc-restart-wake-\d+-\d+$/)
+  s.setScheduledTasks([{ id: plan.taskId, enabled: true }])
+  const result = await $.tool.call({ tool: 'mcp__cc-restart__restart_cc' as never, input: { delaySeconds: 60 } })
+  expect(JSON.stringify(result)).not.toContain('create-wake-task')
+  const entries = JSON.parse(s.files.get(MARKER) ?? '[]')
+  expect(entries).toHaveLength(1)
+  expect(entries[0].delaySeconds).toBe(60)
 })
 
 test('restart_cc：注册表里的任务被禁用也算没建好', async ($, on) => {

@@ -16,11 +16,11 @@
 
 ### 两步调用（不依赖 `wakeTaskId` 参数）
 
-1. **第一次调用**：不重启，只返回一次性定时任务的参数（`taskId` 形如 `cc-restart-wake-<ms>`、`fireAt`、`prompt`），同时把 `{taskId, ts}` 写进 `<数据目录>/wake-plan.json`（默认 `~/.claude/cc-restart/wake-plan.json`，与 `pending.json` 同目录）。
+1. **第一次调用**：不重启，只返回一次性定时任务的参数（`taskId`、`fireAt`、`prompt`），同时把 `{taskId, ts}` 写进 `<数据目录>/wake-plan.json`（默认 `~/.claude/cc-restart/wake-plan.json`，与 `pending.json` 同目录）。任务在调用后 `max(45, delaySeconds + 40)` 秒触发（留 30 秒建任务、再调一次，10 秒余量）；`taskId` 是 `cc-restart-wake-<ms>`，提前量不是 45 秒时为 `cc-restart-wake-<ms>-<提前秒数>`。
 2. 模型按返回的参数调用 `mcp__scheduled-tasks__create_scheduled_task` 建任务。
 3. **第二次调用**（参数同第一次，不需要 `wakeTaskId`）：工具从 `wake-plan.json` 取出任务 id，然后
    - 在桌面版定时任务注册表 `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude-code-sessions\<account>\<workspace>\scheduled-tasks.json` 里确认存在 `id` 与之一致且 `enabled !== false` 的条目（两层目录都未知，逐个查）；找不到就返回 `wake-task-missing`，不重启；
-   - 按任务 id 里的时间戳算离到点还有多久，不足 `delaySeconds × 1000 + 10 秒` 时删掉计划并返回 `wake-task-too-close`，让模型删掉旧任务后重新调用（那时会生成新计划）；
+   - 按任务 id 里的时间戳和提前量算离到点还有多久，不足 `delaySeconds × 1000 + 10 秒` 时删掉计划并返回 `wake-task-too-close`，让模型删掉旧任务后重新调用（那时会生成新计划）；`wake-plan.json` 里的计划已经来不及时，直接重新走第一步，并在返回里提示先用 `delete_scheduled_task` 删掉按旧计划建的任务（`staleTaskId`）；
    - 都通过后写 `pending.json`、启动 worker，成功后清空 `wake-plan.json`。
 
 这样即使模型看到的工具参数定义还是旧的、`wakeTaskId` 被丢掉，第二次调用也能认出自己处在第二步，不会被当成第一步重来。
@@ -30,8 +30,8 @@
 1. 工具枚举桌面版当前打开的所有 Code 会话，判断每个是否在干活（规则见下）。
 2. 写 `~/.claude/cc-restart/pending.json`：**只有一条**，是发起会话；其他会话放在它的 `others` 数组里。
 3. 启动独立的 PowerShell worker（WMI `Win32_Process.Create`，脱离本进程树），等 `delaySeconds` 秒。
-4. worker 只结束 MSIX 包里的 `Claude.exe`，重新启动桌面版，然后**只对发起会话**执行一次 `claude --desktop --resume <id>`。
-5. 发起会话触发 `session.start`：`wake=true` 且 10 分钟内就 `$.prompt.submit({ text: message })`，然后删掉自己那一条（数组空则删文件）。
+4. worker 只结束 MSIX 包里的 `Claude.exe`；主进程确实停掉后，在同一个互斥量下给 `pending.json` 的条目写上 `restartedAt`，再重新启动桌面版（工具调用时带 `-NoResume`，不执行 `claude --desktop --resume`，发起会话由定时任务重新打开）。
+5. 发起会话触发 `session.start`：条目还没有 `restartedAt`（重启前同一进程里的 reload、启用或 worker respawn 也会触发 `session.start`）时什么都不做、条目留着；有 `restartedAt`、`wake=true` 且在 `delaySeconds` + 10 分钟内就 `$.prompt.submit({ text: message })`，然后删掉自己那一条（数组空则删文件）。过期的条目不提交，直接删掉。
 6. 被唤醒的发起会话读到消息里的 others 列表，调用 `mcp__ccd_session_mgmt__list_sessions` / `mcp__ccd_session_mgmt__send_message`（或新的 `SendMessage`，`to` 填 `local_…`）通知其他会话。
 
 ## 唤醒消息（发起会话）
@@ -85,7 +85,7 @@
 - delegate：`tool_result` 文本 `[delegate ... · 后台任务 bg-xxx] 已启动`，之后没有 `【delegate 后台任务 bg-xxx 完成】` / `失败】`。
 - Monitor：`Monitor` 的 `tool_use` 之后没有对应 task-notification。
 - ScheduleWakeup：最后一次不是 `stop: true`，且其后没有真人消息。
-- CronCreate：存在且没有对应的 `CronDelete`。
+- CronCreate：存在且没有对应的 `CronDelete`（`CronDelete` 的 id 是 CronCreate 结果里返回的 job id）。cron 只活在会话内存里，早于上一次重启唤醒消息的不算；但和后台 Bash 不同，会话静默超过 30 分钟仍算（每小时、每天触发的 cron 两次之间本来就是静默的）。
 
 都不满足按**空闲**处理，并把依据写进日志和干跑输出。中断任务按 `type+id` 去重。
 
@@ -99,6 +99,8 @@
     "wake": true,
     "message": "<调用者文字 + others 通知说明>",
     "ts": 1794164000000,
+    "delaySeconds": 5,
+    "restartedAt": 1794164006000,
     "state": "working",
     "reason": "发起重启的会话",
     "initiator": true,

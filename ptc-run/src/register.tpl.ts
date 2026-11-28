@@ -483,6 +483,9 @@ export const register: Register = (on, options) => {
         } catch {
           dedupLive = false
         }
+        // The runner wipes its file on dedupReset: start the id list over too, or a dead id (an error result, a cleared
+        // or compacted one) would fail every later check until the list is cut at DEDUP_MAX_IDS.
+        if (!dedupLive) dedupRuns.delete(dedupKey)
       }
     }
     /** Records this call's own result as the newest thing the model has seen (its content backs the next dedup). */

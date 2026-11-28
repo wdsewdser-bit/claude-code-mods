@@ -1,15 +1,17 @@
 // 查 ChatGPT/Codex 订阅额度：经 CPA 管理接口代理 wham/usage；失败时退回 CPA 记下的最近响应头。
-// 管理 key：环境变量 CPA_MANAGEMENT_KEY，或 ~/.claude/delegate/cpa-mgmt.key。输出一行 JSON。
+// CPA 位置和 cpa-admin.mjs 一样认 DELEGATE_CPA_BASE（旧名 CPA_BASE 仍可用）。
+// 管理 key：环境变量 CPA_MANAGEMENT_KEY，或 DELEGATE_CPA_MGMT_KEY_FILE 指的文件（默认 ~/.claude/delegate/cpa-mgmt.key）。输出一行 JSON。
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 
-const BASE = process.env.CPA_BASE ?? 'http://127.0.0.1:8317'
+const BASE = (process.env.DELEGATE_CPA_BASE || process.env.CPA_BASE || 'http://127.0.0.1:8317').replace(/\/+$/, '')
+const KEY_FILE = process.env.DELEGATE_CPA_MGMT_KEY_FILE || `${homedir()}/.claude/delegate/cpa-mgmt.key`
 const out = v => process.stdout.write(JSON.stringify(v) + '\n')
 
 const keyOf = () => {
   if (process.env.CPA_MANAGEMENT_KEY) return process.env.CPA_MANAGEMENT_KEY.trim()
   try {
-    return readFileSync(`${homedir()}/.claude/delegate/cpa-mgmt.key`, 'utf8').trim()
+    return readFileSync(KEY_FILE, 'utf8').trim()
   } catch {
     return ''
   }
@@ -50,7 +52,7 @@ const fromSignals = s => {
 
 const main = async () => {
   const key = keyOf()
-  if (key === '') return out({ ok: false, error: '没有 CPA 管理 key（~/.claude/delegate/cpa-mgmt.key）' })
+  if (key === '') return out({ ok: false, error: `没有 CPA 管理 key（${KEY_FILE}）` })
   const auth = { Authorization: `Bearer ${key}` }
   const res = await fetch(`${BASE}/v0/management/auth-files`, { headers: auth, signal: AbortSignal.timeout(8000) })
   if (!res.ok) return out({ ok: false, error: `CPA auth-files 返回 ${res.status}` })

@@ -23,6 +23,7 @@ const server=http.createServer(async(req,res)=>{
    let s='';for await(const c of req)s+=c
    state[family]=JSON.parse(s);writes.push({family,body:state[family]});return res.end('{"status":"ok"}')
  }
+ if(url.pathname==='/v0/management/auth-files') return res.end(JSON.stringify({files:[]}))
  if(url.pathname.endsWith('/credentials')) return res.end(JSON.stringify({files:[{name:'codex-one',provider:'codex',disabled:false,email:'test@example.test',access_token:'fake-oauth-token'},{name:'claude-other',provider:'claude'}]}))
  if(url.pathname.endsWith('/oauth/auth-url'))return res.end(JSON.stringify({url:'https://example.test/authorize',state:'fake-state'}))
  if(url.pathname.endsWith('/oauth/status'))return res.end('{"status":"wait"}')
@@ -32,6 +33,9 @@ const server=http.createServer(async(req,res)=>{
 await new Promise(r=>server.listen(0,'127.0.0.1',r))
 const base='http://127.0.0.1:'+server.address().port
 process.env.DELEGATE_CPA_BASE=base;process.env.DELEGATE_CPA_MGMT_KEY_FILE=keyFile
+// 锁文件在 ~/.claude/delegate 下：把家目录指到临时目录（里面还没有 .claude），既不碰真实家目录，也覆盖新装机器的情形。
+process.env.USERPROFILE=dir;process.env.HOME=dir
+const lockDir=path.join(dir,'.claude','delegate')
 const {execute}=await import('../scripts/cpa-admin.mjs')
 try {
  await test('CPA save preserves unrelated groups and declares all thinking levels',async()=>{
@@ -39,6 +43,13 @@ try {
   assert.equal(state['openai-compatibility'][0].name,'other')
   const g=state['openai-compatibility'][1]
   assert.equal(g.prefix,'sample');assert.deepEqual(g.models[0].thinking.levels,['low','medium','high','xhigh','max'])
+ })
+ await test('the lock directory is created on a fresh machine and the lock is released',async()=>{
+  assert.ok(fs.existsSync(lockDir));assert.ok(!fs.existsSync(path.join(lockDir,'cpa-admin.lock')))
+ })
+ await test('only an existing lock reports a concurrent write',async()=>{
+  const lock=path.join(lockDir,'cpa-admin.lock');fs.writeFileSync(lock,'')
+  try { await assert.rejects(()=>execute('delete',{id:'nothing'}),/另一个 CPA 写入正在执行/) } finally { fs.rmSync(lock,{force:true}) }
  })
  await test('metadata view never exposes keys and empty key omission preserves keys',async()=>{
   await execute('save',{id:'sample',protocol:'chat',baseUrl:base+'/v1',models:['m1','m2']})
@@ -66,6 +77,17 @@ try {
  })
  await test('delete reads and writes just the matching family',async()=>{
   const count=writes.length;await execute('delete',{id:'sample'});assert.equal(state.claude.length,0);assert.equal(writes.length,count+1);assert.equal(state['openai-compatibility'].length,1)
+ })
+ await test('save trims the pasted base-url before storing it',async()=>{
+  await execute('save',{id:'trimmed',protocol:'chat',baseUrl:' '+base+'/v1/ \n',key:'fake-upstream-secret',models:['m1']})
+  assert.equal(state['openai-compatibility'].find(x=>x.name==='trimmed')['base-url'],base+'/v1')
+  await execute('delete',{id:'trimmed'});assert.equal(state['openai-compatibility'].length,1)
+ })
+ await test('gpt-quota honors DELEGATE_CPA_BASE and DELEGATE_CPA_MGMT_KEY_FILE',async()=>{
+  const scriptPath=fileURLToPath(new URL('../scripts/gpt-quota.mjs',import.meta.url))
+  const env={...process.env,DELEGATE_CPA_BASE:base+'/',DELEGATE_CPA_MGMT_KEY_FILE:keyFile};delete env.CPA_BASE;delete env.CPA_MANAGEMENT_KEY
+  const c=spawn(process.execPath,[scriptPath],{stdio:['ignore','pipe','pipe'],env});let out='';c.stdout.on('data',d=>out+=d);c.stderr.resume();await new Promise(r=>c.on('close',r))
+  assert.deepEqual(JSON.parse(out),{ok:false,error:'CPA 里没有 Codex 凭据'})
  })
  await test('accounts are sanitized and OAuth sessions can be cancelled without switching accounts',async()=>{
   const r=await execute('gpt-accounts');assert.equal(r.accounts.length,1);assert.ok(!JSON.stringify(r).includes('fake-oauth-token'))

@@ -13,7 +13,7 @@ import type { AgentNote, Env, HeldAttachment, ImportedMessage, Io, Session } fro
 import { describeFill, isCold, limitOf, shouldContinue } from './lib/usage.ts'
 import { changedText, ENV, enabledOf, readConfig, switchOf } from './lib/config.ts'
 import type { LedgerSnapshot, Config } from './lib/types.ts'
-import { DEFAULTS, OWN_TOOL_PREFIX } from './lib/types.ts'
+import { DEFAULTS, MOD_NOTE_HEADS, OWN_TOOL_PREFIX } from './lib/types.ts'
 
 /** The section of the system prompt, the same all session long. */
 const SYSTEM_TEXT =
@@ -64,14 +64,21 @@ const sessions = new Map<string, Session>()
 const sessionDirs = new Map<string, string>()
 /** A first import must finish before any concurrent hook can allocate history numbers. */
 const openingSessions = new Map<string, Promise<Session>>()
-/** The compaction limit per session, computed once; a key present means it was asked for. */
-const limits = new Map<string, number | undefined>()
+/**
+ * The compaction limit per session, with the context window it was read under: a
+ * `/model` change that moves the window reads it again. A failed read is not kept.
+ */
+const limits = new Map<string, { window: number | undefined; limit: number }>()
 /** The main thread's recent tool calls, by tool_use_id, to name a result's tool and input. */
 // Prompts a person submitted and the conversation has not stored yet. The row
 // the engine then appends does not always say who sent it (a headless
 // session's own prompt arrives there as `unclassified`), so the submission,
 // which does, is matched to its row by text.
 const personTexts: string[] = []
+// Someone else's held messages this mod submitted again, framed under its own name: the
+// row the engine then appends says only that this plugin sent it, so it is matched here
+// by text and stored under the origin it came with, in the words it came with.
+const outsideResubmits: { text: string; from: string; body: string }[] = []
 // The last background row filed per door/name, so an unchanged repeat in the same window is not filed again.
 const lastBackground = new Map<string, { window: number; text: string }>()
 // An automatic compaction overtook a switch the model had been granted: the
@@ -296,7 +303,7 @@ const attachmentNotice = (item: {
 const lostAttachmentsNote = (attachments: readonly HeldAttachment[]): string => {
   const kinds = [...new Set(attachments.map(item => ATTACHMENT_NAMES[item.type] ?? item.type))].join('、')
 
-  return `（附件提示：这条消息原本带了 ${attachments.length} 个附件（${kinds}），换窗口时无法保留，只补发了文字。请不要猜测附件里是什么，等用户重新粘贴。）`
+  return `${MOD_NOTE_HEADS.lost}这条消息原本带了 ${attachments.length} 个附件（${kinds}），换窗口时无法保留，只补发了文字。请不要猜测附件里是什么，等用户重新粘贴。）`
 }
 
 /** Puts a system line in the conversation; false when it could not be shown. */
@@ -343,7 +350,7 @@ const deliverHeld = async ($: EngineInterface, session: Session): Promise<void> 
     // saved are handed over by path; anything else is gone, and both sides are told so.
     const notes: string[] = []
     if (item.images.length > 0) {
-      notes.push(`（用户原消息附了图片，已保存在：${item.images.join('、')}，请用 Read 查看。）`)
+      notes.push(`${MOD_NOTE_HEADS.images}，已保存在：${item.images.join('、')}，请用 Read 查看。）`)
     }
     const lost = item.attachments.filter(
       attachment => !(item.images.length > 0 && attachment.type === 'image'),
@@ -354,6 +361,12 @@ const deliverHeld = async ($: EngineInterface, session: Session): Promise<void> 
     // re-submitted as the person's own it would read, and be booked, as the user's words.
     const outside = item.from === undefined ? undefined : fromLabel(item.from)
     const text = outside === undefined ? body : `（换窗口前收到的${outside}，不是用户本人的话，原文如下）\n\n${body}`
+    // Noted before the submission, since its row may be appended before the call returns.
+    const outsideEntry = item.from === undefined ? undefined : { text: text.trim(), from: item.from, body }
+    if (outsideEntry !== undefined) {
+      outsideResubmits.push(outsideEntry)
+      if (outsideResubmits.length > 20) outsideResubmits.shift()
+    }
     let isDelivered = false
     try {
       const entered = await $.prompt.submit(outside === undefined ? { text, asUser: true } : { text })
@@ -361,6 +374,10 @@ const deliverHeld = async ($: EngineInterface, session: Session): Promise<void> 
       if (!isDelivered) logError($, 'prompt.submit resubmit', 'the re-submitted prompt was dropped')
     } catch (error) {
       logError($, 'prompt.submit resubmit', error)
+    }
+    if (!isDelivered && outsideEntry !== undefined) {
+      const at = outsideResubmits.indexOf(outsideEntry)
+      if (at !== -1) outsideResubmits.splice(at, 1)
     }
     // The person's words are gone unless the session says so.
     if (!isDelivered && !(await tellPerson($, unsentNotice(RESUBMIT_LEAD, item.text)))) return
@@ -481,25 +498,32 @@ const startNoter = async ($: EngineInterface): Promise<void> => {
   }
 }
 
-/** The compaction threshold the engine reports, computed once per session. */
-const limitFor = async ($: EngineInterface, id: string): Promise<number | undefined> => {
-  if (!limits.has(id)) {
-    limits.set(
-      id,
-      await attempt(async () => {
-        const usage = await $.session.usage({ breakdown: 'summary' })
+/**
+ * The compaction threshold the engine reports, read once per session and again when the
+ * context window it was read under changes (`window`, as the caller already has it). A
+ * read that fails keeps the last good value, or none, and the next call tries again.
+ */
+const limitFor = async ($: EngineInterface, id: string, window?: number): Promise<number | undefined> => {
+  const held = limits.get(id)
+  if (held !== undefined && (window === undefined || held.window === window)) return held.limit
+  const read = await attempt(async () => {
+    const usage = await $.session.usage({ breakdown: 'summary' })
 
-        return limitOf(usage.context.breakdown?.autoCompactThreshold, config)
-      }, undefined),
-    )
-  }
+    return {
+      window: window ?? usage.context.window,
+      limit: limitOf(usage.context.breakdown?.autoCompactThreshold, config),
+    }
+  }, undefined)
+  if (read === undefined) return held?.limit
+  limits.set(id, read)
 
-  return limits.get(id)
+  return read.limit
 }
 
 /** The figures a decision reads, each one degrading to nothing rather than throwing. */
 const envOf = async ($: EngineInterface, id: string): Promise<Env> => {
-  const tokens = await attempt(async () => (await $.session.usage()).context.tokens, undefined)
+  const context = await attempt(async () => (await $.session.usage()).context, undefined)
+  const tokens = context?.tokens
   const fiveHourPercent = await attempt(
     async () => (await $.session.usage()).rateLimits.find(limit => limit.kind === 'five_hour')?.percentUsed,
     undefined,
@@ -511,7 +535,7 @@ const envOf = async ($: EngineInterface, id: string): Promise<Env> => {
 
   return {
     tokens,
-    limit: (await limitFor($, id)) ?? limitOf(undefined, config),
+    limit: (await limitFor($, id, context?.window)) ?? limitOf(undefined, config),
     cache,
     fiveHourPercent,
   }
@@ -1642,16 +1666,24 @@ export const register: Register = (on, options) => {
         // With the source confirmed, only the engine's own envelopes are ruled out by their opening; any other `<` is the person's words.
         const isConfirmed = at !== -1 || isPersonOrigin(e.origin) || isOurUser(e.origin)
         const isPerson = isConfirmed && stripped !== '' && looksLikePerson(stripped, true)
+        // A held message from outside that this mod framed and submitted again is stored as it
+        // first came: a coordinator's hand-off is still a hand-off after a cold switch.
+        let outsideAt = -1
+        if (isOurs(e.origin) && !isPerson) {
+          outsideAt = outsideResubmits.findIndex(entry => entry.text === said.trim())
+          if (outsideAt === -1 && stripped !== '') outsideAt = outsideResubmits.findIndex(entry => entry.text === stripped)
+        }
+        const outside = outsideAt === -1 ? undefined : outsideResubmits.splice(outsideAt, 1)[0]
         await session.record({
           uuid: e.uuid,
           role: 'user',
           ...(isPerson ? { isPerson: true as const } : {}),
           // Kept as the engine stamped it: a coordinator's hand-off is told by this, not by its words.
-          origin: e.origin.kind,
+          origin: outside === undefined ? e.origin.kind : outside.from.startsWith('plugin:') ? 'plugin' : outside.from,
           // The handoff a switch answers with comes back through this door, not `compaction`;
           // naming it lets a search by that door find what each window opened with.
           ...(isHandoffText(said) ? { door: 'compaction' } : {}),
-          text: textOf(e.message.content),
+          text: outside === undefined ? textOf(e.message.content) : outside.body,
         })
         // What an earlier note-taker run left for the ledger joins the page here, before
         // anything reads it: a prompt is the first moment after that run that this
@@ -1928,11 +1960,15 @@ export const register: Register = (on, options) => {
     let session: Session | undefined
     let env: Env | undefined
     let id: string | undefined
+    // An automatic compaction that core summarizes can overtake a granted switch too. Read
+    // before core runs: the pending switch expires on its own while a summary is written.
+    let overtook = false
     try {
       id = await idOf($)
       session = await sessionOf($)
       if (id === undefined || session === undefined) return next(e)
       env = await envOf($, id)
+      overtook = !mine && e.trigger === 'auto' && session.pending() !== null
       let isZeroSummary = mine || (e.trigger === 'auto' && session.canSkipSummary())
       if (isZeroSummary) {
         // A zero-summary switch drops the conversation on the promise that the files hold it, so that must be true.
@@ -1984,6 +2020,7 @@ export const register: Register = (on, options) => {
         lastCommitAt = Date.now()
         // When the disk check sent a switch the model asked for down this path, `turn.complete` still has to see it happened.
         if (mine) committed = true
+        if (overtook) continueAfterTurn = true
         awaitingPrefix = true
         armAttachments($)
 
@@ -2010,7 +2047,9 @@ export const register: Register = (on, options) => {
       const id = await idOf($)
       // Every turn but the mod's own writes the whole cache: the person's, another session's,
       // another plugin's, a task's notification. Only what this mod submits itself goes by.
-      if (session !== undefined && id !== undefined && !isOurs(e.origin)) {
+      // A slash or skill command goes by too: a `{ drop }` stops it before it renders, and
+      // what could be submitted again is only its line as text, never the command.
+      if (session !== undefined && id !== undefined && !isOurs(e.origin) && e.command === undefined) {
         // During a switch every such message waits its turn; otherwise only a cold cache holds one.
         // A switch already running (asked for by hand or by the model) is the one this message
         // waits for; one already made, with no request since, left a window that is not cold.
@@ -2118,7 +2157,7 @@ export const register: Register = (on, options) => {
       const session = await sessionOf($)
       const id = await idOf($)
       if (session !== undefined && id !== undefined) {
-        const limit = await limitFor($, id)
+        const limit = await limitFor($, id, e.context.window)
         if (limit !== undefined) {
           $.ui.status(describeFill(e.context.tokens, limit, session.window()))
         }
@@ -2155,6 +2194,7 @@ export const register: Register = (on, options) => {
     lastStep = null
     continueAfterTurn = false
     personTexts.length = 0
+    outsideResubmits.length = 0
     lastBackground.clear()
     calls.clear()
 

@@ -108,7 +108,7 @@ describe('read-only extra read roots (PTC_RUN_READ_ROOTS)', () => {
 const wireDedup = (
   $: never,
   on: never,
-  opts: { env?: Record<string, string>; sid?: string; messages?: unknown[]; stdout?: string } = {},
+  opts: { env?: Record<string, string>; sid?: string; messages?: unknown[]; stdout?: string; exitCodes?: number[] } = {},
 ) => {
   const o = on as (name: string, fn: (a: never, b: never) => unknown) => void
   const payloads: Record<string, unknown>[] = []
@@ -124,7 +124,7 @@ const wireDedup = (
     const first = raw.slice(0, raw.indexOf('\n') === -1 ? raw.length : raw.indexOf('\n'))
     try { payloads.push(JSON.parse(first)) } catch { payloads.push({ unparsed: true }) }
     state.calls++
-    return { value: { exitCode: 0, stdout: opts.stdout ?? 'ok', stderr: '' } }
+    return { value: { exitCode: opts.exitCodes?.[state.calls - 1] ?? 0, stdout: opts.stdout ?? 'ok', stderr: '' } }
   })
   const engine = $ as unknown as { tool: { call: (v: never) => Promise<unknown> } }
   const call = (extra: Record<string, unknown> = {}) =>
@@ -160,6 +160,19 @@ describe('read dedup handshake (PTC_RUN_READ_DEDUP)', () => {
     await t.call({ tool_use_id: 'toolu_4' })
     await t.call({ tool_use_id: 'toolu_5' })
     expect(t.payloads[4]?.dedupReset).toBe(true)
+  })
+
+  test('a failed run costs one reset, not the next twenty calls', { timeoutMs: 20_000 }, async ($, on) => {
+    const t = wireDedup($ as never, on as never, { sid: 'sid-err', stdout: 'line one of the output', exitCodes: [2] })
+    await t.call({ tool_use_id: 'toolu_1' }) // the program threw: an error result
+    const err1 = { type: 'tool_result', tool_use_id: 'toolu_1', is_error: true, content: [{ type: 'text', text: 'line one of the output' }] }
+    t.state.messages = [{ role: 'user', content: [err1] }]
+    await t.call({ tool_use_id: 'toolu_2' })
+    expect(t.payloads[1]?.dedupReset).toBe(true) // an error result never counts as live
+    const ok2 = { type: 'tool_result', tool_use_id: 'toolu_2', content: [{ type: 'text', text: 'line one of the output' }] }
+    t.state.messages = [{ role: 'user', content: [err1] }, { role: 'user', content: [ok2] }]
+    await t.call({ tool_use_id: 'toolu_3' })
+    expect(t.payloads[2]?.dedupReset).toBe(false) // the record started over at toolu_2 instead of keeping the dead id
   })
 
   test('PTC_RUN_READ_DEDUP=0 turns it off', { timeoutMs: 20_000 }, async ($, on) => {

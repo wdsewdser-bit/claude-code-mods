@@ -395,6 +395,17 @@ type JobReply = {
   askTimeout?: boolean
   // 作业结束后还在跑的子进程（runner 在运行中记下的后代，只提醒、不替你杀）
   leftover?: { pid: number; name: string; cmd: string }[]
+  // stdin 关了之后才到、没送进去的插话（runner 收尾时从 inbox 取出来的原文）
+  undelivered?: string[]
+}
+
+const UNDELIVERED_MARK = '条插话在作业收尾时才到'
+/** 没送进去的插话单独一行：失败分支不显示 text，成功分支的 text 可能被截断，runner 写进 text 的那行都可能丢。 */
+const undeliveredNote = (reply: JobReply): string => {
+  const late = Array.isArray(reply.undelivered) ? reply.undelivered.filter(t => typeof t === 'string') : []
+  if (late.length === 0) return ''
+  const brief = late.map(t => (t.length > 120 ? `${t.slice(0, 120)}…` : t).replace(/\s+/g, ' ')).join(' / ')
+  return `\n⚠ 有 ${late.length} ${UNDELIVERED_MARK}、没送进去：${brief}；要它处理就用 resume 重发`
 }
 
 // 进程成功（ok）不等于任务完成：把任务终态和实际模型单独说一行，附在返回文本末尾。
@@ -510,12 +521,24 @@ const paneAction = async ($: EngineInterface, fn: () => Promise<void>): Promise<
   try { await fn() } catch (error) { await setFlash($, `CPA 操作失败：${messageOf(error).slice(0, 200) || '未知错误'}`) }
   await redraw($)
 }
-const refreshProviders = async ($: EngineInterface): Promise<void> => {
-  const result = await admin($, 'providers')
-  cpaProviders = result.providers || []
+// 至少成功拉到过一次 CPA 名单：之前的 cpaProviders 只是初始的 []，不能拿去覆盖 cfg。
+let providersFetched = false
+const fetchProviders = async ($: EngineInterface): Promise<void> => {
+  cpaProviders = (await admin($, 'providers')).providers || []
+  providersFetched = true
+}
+// 把 CPA 的供应商名单同步进 cfg：会经 saveConfig 写 state，绘制路径里不能调；名单没变就不写。
+// 没成功拉到过名单就不写：写进空表会让 normalize 清掉 flash/pro 档位、GPT 来源退回订阅、自定义名称丢失。
+const syncProviderNames = async ($: EngineInterface): Promise<void> => {
+  if (!providersFetched) return
   const config = await loadConfig($)
   const providers = cpaProviders.map(p => ({ id: p.id, name: config.providers.find(x => x.id === p.id)?.name || p.name }))
+  if (JSON.stringify(providers) === JSON.stringify(config.providers)) return
   await saveConfig($, normalize({ ...config, providers }))
+}
+const refreshProviders = async ($: EngineInterface): Promise<void> => {
+  await fetchProviders($)
+  await syncProviderNames($)
   paneLoaded = true
 }
 const refreshAccounts = async ($: EngineInterface): Promise<void> => { cpaAccounts = (await admin($, 'gpt-accounts')).accounts || [] }
@@ -532,7 +555,7 @@ const saveProvider = async ($: EngineInterface, models?: string[]): Promise<void
   if (!d.pName.trim()) { await setFlash($, '名称不能为空'); return }
   if (!d.pUrl.trim()) { await setFlash($, 'base-url 不能为空'); return }
   if (!existing && !d.pKey.trim()) { await setFlash($, '新增供应商需要填 key'); return }
-  await admin($, 'save', { id, name: d.pName, protocol: editProtocol, baseUrl: d.pUrl, ...(d.pKey.trim() ? { key: d.pKey.trim() } : {}), models: models || existing?.models || [] })
+  await admin($, 'save', { id, name: d.pName, protocol: editProtocol, baseUrl: d.pUrl.trim(), ...(d.pKey.trim() ? { key: d.pKey.trim() } : {}), models: models || existing?.models || [] })
   const config = await loadConfig($)
   await saveConfig($, { ...config, providers: [...config.providers.filter(p => p.id !== id), { id, name: d.pName.trim() }] })
   editId = id
@@ -546,8 +569,8 @@ const startLogin = async ($: EngineInterface): Promise<void> => {
   loginUrl = r.url || ''; loginState = r.state || ''
   if (!/^https:\/\//.test(loginUrl) || !loginState) throw new Error('登录接口未返回 URL / state')
   loginNext = 0; loginUntil = Date.now() + 300_000
-  // 不经过 cmd：cmd 会把 URL 里的 & 当命令分隔符，只打开到第一个参数为止。
-  // Bypass cmd: it splits the URL at '&' and drops every OAuth param after client_id.
+  // 不经过 cmd：URL 里的 & 会被 cmd 当成命令分隔符，%xx 还可能被展开。FileProtocolHandler 把整段原样当 URL 交给默认浏览器。
+  // Pass the whole OAuth URL directly to the browser, without cmd parsing '&' or '%xx'.
   try { await $.process.run(['rundll32', 'url.dll,FileProtocolHandler', loginUrl]) } catch { /* link remains visible */ }
 }
 // Called by the existing session-scoped clock, never a short-lived button handler's clock.
@@ -1158,6 +1181,16 @@ const readStatus = async ($: EngineInterface, dir: string): Promise<JobStatusFil
   }
 }
 
+// normalizeStatus 不带 inputClosed：直接看原始 status.json。读不到就当没关。
+const inputClosedIn = async ($: EngineInterface, dir: string): Promise<boolean> => {
+  try {
+    const raw = JSON.parse(await $.fs.read(`${dir}/status.json`)) as { inputClosed?: unknown } | null
+    return raw?.inputClosed === true
+  } catch {
+    return false
+  }
+}
+
 const readResult = async ($: EngineInterface, dir: string): Promise<JobReply | undefined> => {
   try {
     const raw = JSON.parse(await $.fs.read(`${dir}/result.json`)) as unknown
@@ -1327,6 +1360,11 @@ const callTool = async (
       }
     }
   }
+  // resume 传的也可能是作业 id（loadJob 两种都认）：交给 runner 的必须是 agent id，不能把 bg-/fg- 当 --resume。
+  const resumeId = old === undefined ? '' : (old.sessionId ?? '')
+  if (old !== undefined && resumeId === '') {
+    return { result: `delegate: 作业 ${old.jobId} 没有记下 agent id（会话没建起来），无法 resume；去掉 resume 新建一个。`, isError: true }
+  }
   const given = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : undefined
   let cwd = given ?? old?.cwd
   let cwdNote = ''
@@ -1433,7 +1471,7 @@ const callTool = async (
     ...(readPathsActive ? { readPaths } : {}),
     cwd: cwd ?? (recordedCwd === '' ? undefined : recordedCwd),
     maxTurns: typeof input.maxTurns === 'number' ? input.maxTurns : undefined,
-    resume: resume === '' ? undefined : resume,
+    resume: resumeId === '' ? undefined : resumeId,
   }
   // gpt carries no url/key: the runner asks ensure_cpa.py for them (and starts CPA if it is down).
   // The wire model keeps the provider prefix (CPA routes on it); the job record stores the bare one.
@@ -1452,7 +1490,7 @@ const callTool = async (
   const sessionId = resume === '' && target !== 'agy' ? uuid() : undefined
   const record: JobRecord = {
     jobId,
-    sessionId: sessionId ?? resume,
+    sessionId: sessionId ?? resumeId,
     tier: target,
     model: modelId,
     ...('effort' in job && typeof job.effort === 'string' ? { effort: job.effort } : {}),
@@ -1545,17 +1583,19 @@ const settle = async (
     left.length === 0
       ? ''
       : `\n⚠ 有 ${left.length} 个子进程在作业结束后还在运行：${left.map(p => `${p.pid} ${p.name} ${p.cmd}`.trim()).join('，')}，确认没用了就 taskkill //PID <pid> //F`
+  const lateNote = undeliveredNote(reply)
   if (!reply.ok) {
     const changes = record.mode === 'work' && reply.error !== 'cancelled' ? await changesIn($, record.cwd, record.at) : ''
-    return { result: `${head}\n失败：${reply.error ?? reply.text ?? '未知原因'}${changes}${tail}${leftoverNote}${usageNote === '' ? '' : `\n${usageNote}`}`, isError: true }
+    return { result: `${head}\n失败：${reply.error ?? reply.text ?? '未知原因'}${changes}${tail}${leftoverNote}${lateNote}${usageNote === '' ? '' : `\n${usageNote}`}`, isError: true }
   }
-  const text = reply.text ?? ''
+  // runner 也把这行写进了 text：去掉它，统一放到截断之后单独一行，免得重复或被截掉。
+  const text = lateNote === '' ? (reply.text ?? '') : (reply.text ?? '').split('\n').filter(l => !(l.startsWith('⚠ 有 ') && l.includes(UNDELIVERED_MARK))).join('\n')
   // 请示没等到回复就结束了：通知里点明，别当成正常完成。
   const askNote = reply.askTimeout === true ? ASK_END_NOTE : ''
 
   return {
     ...(reply.askTimeout === true ? { askTimeout: true as const } : {}),
-    result: `${head}\n${askNote}${text.length > MAX_REPLY ? `${text.slice(0, MAX_REPLY)}\n…（已截断）` : text}${tail}${usageNote === '' ? '' : `\n${usageNote}`}`,
+    result: `${head}\n${askNote}${text.length > MAX_REPLY ? `${text.slice(0, MAX_REPLY)}\n…（已截断）` : text}${tail}${lateNote}${usageNote === '' ? '' : `\n${usageNote}`}`,
   }
 }
 
@@ -1605,12 +1645,18 @@ const ASK_END_NOTE = '它发了请示、等不到回复就结束了，下面是�
 /** cwd 下的改动摘要：失败或中止的作业可能已经写了文件。 */
 const changesIn = async ($: EngineInterface, cwd: string, since: number): Promise<string> => {
   try {
-    const ran = await $.process.run(['git', 'status', '--porcelain'], { cwd, timeoutMs: 15_000 })
+    // 不用 --porcelain：它的路径总是相对仓库根，cwd 在子目录时拼出来的路径全不存在、mtime 过滤失效。
+    // --short 加 relativePaths 的行格式相同，路径相对 cwd（cwd 外的显示成 ../x），直接拼在 cwd 上即可。
+    const ran = await $.process.run(
+      // status.branch=true 时 --short 会多一行 `## 分支`：关掉，下面也跳过 `## ` 行，免得当成删掉的文件。
+      ['git', '-c', 'status.relativePaths=true', '-c', 'core.quotepath=false', '-c', 'color.status=false', '-c', 'status.branch=false', 'status', '--short'],
+      { cwd, timeoutMs: 15_000 },
+    )
     if (ran.exitCode !== 0) return `\n⚠ 子进程可能已经改了 ${cwd} 下的文件（不是 git 仓库，列不出改动），重派前先自己检查。`
     // 只算作业开始之后改过的：cwd 里别的未提交改动不归它。
     const touched: string[] = []
     for (const line of ran.stdout.split('\n')) {
-      if (line.trim() === '') continue
+      if (line.trim() === '' || line.startsWith('## ')) continue
       const name = line.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, '')
       const stat = await $.fs.stat(`${cwd.replace(/\\/g, '/')}/${name}`).catch(() => undefined)
       // 删掉的文件没法看 mtime：照样列出来。
@@ -1631,14 +1677,11 @@ const runBackground = async (
   record: JobRecord,
   job: Record<string, unknown>,
 ): Promise<void> => {
+  // 直到 notified=false 存盘之前都留在 ownJobs 里：settle 存了 done 之后还要查额度等好一会儿，
+  // 这段时间计时器若把它当成“没通知过”补发一次，之后这里再写 notified=false 就会重发。
+  ownJobs.add(record.jobId)
   try {
-    ownJobs.add(record.jobId)
-    // ownJobs 要留到结果文件写完、notified: false 存盘之后才删：settle 已把状态记成 done，
-    // 早删的话每分钟巡检会抢在结果文件写出前按旧格式发一次，这里再置 false 又发一次（重复通知）。
-    const done = await settle($, record, await runJob($, job)).catch(error => {
-      ownJobs.delete(record.jobId)
-      throw error
-    })
+    const done = await settle($, record, await runJob($, job))
     // 完整结果写进 results/<id>.md，计时器补发通知时照它发。
     try {
       const home = await homeOf($)
@@ -1647,12 +1690,15 @@ const runBackground = async (
         await $.fs.write(file, done.result)
       }
     } catch {}
-    // 交给计时器投递：它用会话级的 $，送不进去会每分钟再试。先置位，存盘失败也会补。
+    // 交给计时器投递：它用会话级的 $，送不进去会每分钟再试。
     record.notified = false
-    await saveJob($, record).finally(() => ownJobs.delete(record.jobId))
-    notifyGeneration += 1
+    await saveJob($, record)
   } catch (error) {
     $.ui.log(`delegate: background job ${record.jobId} failed: ${messageOf(error)}`, { to: 'debug' })
+  } finally {
+    // 先放出来再推代数：反过来的话那一拍会因为还在 ownJobs 里被跳过，通知要拖到下一次巡检。
+    ownJobs.delete(record.jobId)
+    notifyGeneration += 1
   }
 }
 
@@ -1763,7 +1809,8 @@ const statusAction = async (
   if (id === '') return { result: 'delegate_status 需要 id（delegate_list 里那个作业 id）', isError: true }
   const rec = await loadJob($, id)
   const root = await rootOf($)
-  const dir = root === undefined ? undefined : jobDir(root, id)
+  // 传的可能是 agent id：目录按作业 id 拼（runner 写的是 jobs/<jobId>）；没有记录时才退回原输入。
+  const dir = root === undefined ? undefined : jobDir(root, rec?.jobId ?? id)
   const status = dir === undefined ? undefined : await readStatus($, dir)
   if (rec === undefined && status === undefined) return noSuchJob(id)
   const result = dir === undefined ? undefined : await readResult($, dir)
@@ -1787,7 +1834,8 @@ const cancelAction = async (
   }
   const root = await rootOf($)
   if (root === undefined) return { result: 'delegate: 找不到家目录，没法取消', isError: true }
-  const dir = jobDir(root, id)
+  // 传的可能是 agent id：取消标记要写进 runner 看的 jobs/<jobId>。
+  const dir = jobDir(root, rec.jobId)
   try {
     await $.fs.write(`${dir}/cancel`, JSON.stringify({ at: Date.now(), by: 'delegate_cancel' }))
   } catch (error) {
@@ -1825,7 +1873,7 @@ const cancelAction = async (
       : `agent ${sessionId} 还在，要接着做就 resume 它（delegate_flash / delegate_pro / delegate_gpt 传 resume: "${sessionId}"），它带着已经做过的内容继续。`
 
   return {
-    result: `[delegate ${id} 已取消${how}]\n${next}`,
+    result: `[delegate ${rec.jobId} 已取消${how}]\n${next}`,
     ...(stillAlive && !forced ? { isError: true as const } : {}),
   }
 }
@@ -1847,13 +1895,19 @@ const sendAction = async (
   }
   const root = await rootOf($)
   if (root === undefined) return { result: 'delegate: 找不到家目录，没法送消息', isError: true }
-  const dir = jobDir(root, id)
+  // 传的可能是 agent id：inbox 要写进 runner 读的 jobs/<jobId>。
+  const dir = jobDir(root, rec.jobId)
   const status = await readStatus($, dir)
   if (status !== undefined && status.stream !== true) {
     return {
       result: 'delegate: 这个作业不是流式输入启动的（旧版本），插不了话；用 delegate_cancel 结束它再 resume 把要求写进 task。',
       isError: true,
     }
+  }
+  // runner 已关了 stdin（正在收尾）：再投进 inbox 也没人读。看 inputClosed，不看 phase。
+  if (await inputClosedIn($, dir)) {
+    const hint = rec.sessionId === null ? '等它结束后重新派' : `等它结束后用 resume ${rec.sessionId}，把要求写进 task`
+    return { result: `delegate: ${rec.jobId} 正在收尾，已经不收插话了；${hint}。`, isError: true }
   }
   const file = `${dir}/inbox/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
   try {
@@ -1863,7 +1917,7 @@ const sendAction = async (
   }
 
   return {
-    result: `[delegate ${id}] 消息已送到 runner，它会在当前轮结束后把这条当作新一轮处理（不打断正在跑的工具）。用 delegate_status("${id}") 看它有没有接上。`,
+    result: `[delegate ${rec.jobId}] 消息已送到 runner，它会在当前轮结束后把这条当作新一轮处理（不打断正在跑的工具）。用 delegate_status("${rec.jobId}") 看它有没有接上。`,
   }
 }
 
@@ -1997,7 +2051,7 @@ const collectRecoveryOnce = async ($: EngineInterface): Promise<JobRecord[]> => 
   const root = await rootOf($)
   const pending: JobRecord[] = []
   for (const rec of records) {
-    // 本进程还在收尾的作业（含刚记成 done、结果文件还没写完的）由 runBackground 交接，巡检不碰。
+    // 本进程还在收尾的作业（已存 done、但结果文件或 notified=false 还没写完）由 runBackground 交接，巡检不碰。
     if (ownJobs.has(rec.jobId)) continue
     if (rec.status === 'running') {
       const status = root === undefined ? undefined : await readStatus($, jobDir(root, rec.jobId))
@@ -3323,7 +3377,16 @@ export const register: Register = on => {
     await read($, versionAtom)
     const config = await loadConfig($)
     if (!paneLoaded) {
-      try { await refreshProviders($); await refreshAccounts($) } catch { /* refresh button permits retry */ }
+      // 只试一次，失败了靠「刷新」按钮重试。绘制里只做只读拉取：写 state 会被宿主拒绝。
+      paneLoaded = true
+      let fetched = false
+      try { await fetchProviders($); fetched = true } catch { /* refresh button permits retry */ }
+      try { await refreshAccounts($) } catch { /* refresh button permits retry */ }
+      // 名单同步要写 cfg/state，挪到下一拍；只在这次拉取成功后才同步（失败时 cpaProviders 还是初始的 []）。
+      // 没有时钟（测试环境）就跳过，点「刷新」时会同步。
+      if (fetched) {
+        try { $.clock.after(0, () => { void syncProviderNames($).catch(() => undefined) }) } catch { /* no clock */ }
+      }
     }
     const draft = await read($, draftAtom)
     const note = await read($, flashAtom)
@@ -3412,9 +3475,12 @@ export const register: Register = on => {
     const gptModels = gptProvider === undefined ? [] : gptProvider.models.map(m => gptShownModel(config, m, gptSource))
     const subscriptionRows = <Box flexDirection="column" overflow="hidden">{quotaRows}<Box gap={1}>{gptControls}</Box><Text wrap="truncate-middle">{loginUrl}</Text>{gptRows}</Box>
     // 缓存保活：只有自定义来源才显示（订阅的额度按次算，没有冷续费这一说）。
-    const keepaliveCost = keepaliveInfo === undefined ? '' : keepaliveInfo.costToday < 0.01 ? keepaliveInfo.costToday.toFixed(4) : keepaliveInfo.costToday.toFixed(2)
+    // --status 可能只回 ok:true 而缺字段：缺的数显示成 ?，不能让整块面板抛错。
+    const kaNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+    const kaCost = kaNum(keepaliveInfo?.costToday)
+    const keepaliveCost = kaCost === undefined ? '?' : kaCost < 0.01 ? kaCost.toFixed(4) : kaCost.toFixed(2)
     const keepaliveRow = <Box flexDirection="column" overflow="hidden">
-      <Text wrap="truncate-end">{keepaliveInfo === undefined ? '缓存保活：读取中…' : `缓存保活：${keepaliveInfo.sessions} 个会话 · 今日重放 ${keepaliveInfo.replaysToday} 次 · 约 $${keepaliveCost}`}</Text>
+      <Text wrap="truncate-end">{keepaliveInfo === undefined ? '缓存保活：读取中…' : `缓存保活：${kaNum(keepaliveInfo.sessions) ?? '?'} 个会话 · 今日重放 ${kaNum(keepaliveInfo.replaysToday) ?? '?'} 次 · 约 $${keepaliveCost}`}</Text>
       <Select
         key="gpt-keepalive"
         label="缓存保活"

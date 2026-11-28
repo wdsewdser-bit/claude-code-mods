@@ -117,11 +117,29 @@ const BOOK = new Set([
 const PROBE = new Set(['Bash', 'PowerShell', 'mcp__ptc-run__run_code'])
 
 /**
+ * A Claude probe: `claude` is the command word of a segment and the flag sits in that same segment, so
+ * `cd …/claude-code-mods && mkdir -p out` is not one. The pieces, in order:
+ * - where a segment starts: the command's start, a separator, or a quote or bracket (run_code's
+ *   `tools.bash({ command: 'claude -p …' })` carries the command inside a string);
+ * - what may stand before the command word: env assignments and wrappers (`sudo`, `nohup`, `env`,
+ *   `npx`/`bunx`, `timeout 60`, `cmd /c`);
+ * - the command word: `claude`, `claude.exe` or `claude.cmd`, bare, after a path, or as a quoted path
+ *   that may hold spaces (`"C:\Program Files\nodejs\claude.cmd"`);
+ * - the rest of the segment up to the flag: anything but a separator, with quoted arguments whole.
+ */
+const CLAUDE_PROBE = new RegExp(
+  /(?:^|[;&|(\n'"`])\s*/.source +
+    /(?:(?:\w+=\S*|sudo|nohup|env|npx|bunx|timeout\s+\S+|cmd(?:\.exe)?\s+\/[cCkK])\s+)*/.source +
+    /(?:"[^"\n]*[/\\]claude(?:\.exe|\.cmd)?"|'[^'\n]*[/\\]claude(?:\.exe|\.cmd)?'|(?:[^\s;&|'"`]*[/\\])?claude(?:\.exe|\.cmd)?)(?=\s)/.source +
+    /(?:[^;&|\n'"`]|"[^"\n]*"|'[^'\n]*')*?\s(?:-p|--print|--version|--doctor)\b/.source,
+)
+
+/**
  * A command that only the main session can run: a Claude probe, an interactive
  * debugger, or a browser. It is never counted and never refused.
  */
 const MAIN_ONLY: readonly RegExp[] = [
-  /\bclaude\b[^\n]*?(?:\s-p\b|\s--print\b|--version\b|--doctor\b)/,
+  CLAUDE_PROBE,
   /--inspect(?:-brk)?\b/,
   /\bdebugpy\b/,
   /\bgdb\b/,

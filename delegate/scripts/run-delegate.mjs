@@ -650,6 +650,8 @@ const main = async () => {
   let keepalive = null
   // 运行中记下见过的后代进程，作业结束（哪条分支都一样）时复查遗留。
   const watch = createProcWatch()
+  // 取出来了却没写进 stdin 的插话；收尾时和 inbox 里剩下的一起报成未送达。
+  const undelivered = []
   // Persist the terminal state before exiting.
   // 收尾要等遗留进程那次检查（最多 3 秒），所以是 async：调用处一律 return done(...)。
   const done = async (value, code = 0) => {
@@ -667,6 +669,16 @@ const main = async () => {
         const line = `⚠ 有 ${left.length} 个子进程在作业结束后还在运行：${brief}，确认没用了就 taskkill //PID <pid> //F`
         const text = typeof value.text === 'string' && value.text !== '' ? `${value.text}\n${line}` : line
         out = { ...value, leftover: left, text }
+      }
+    } catch {}
+    // 收尾时才到的插话（stdin 已关、poll 已停）没人读：取出来报给主会话，不能让它以为已经送到。
+    try {
+      const late = [...undelivered, ...(control?.drain() ?? [])]
+      if (late.length > 0) {
+        const brief = late.map(t => (t.length > 120 ? t.slice(0, 120) + '…' : t).replace(/\s+/g, ' ')).join(' / ')
+        const line = `⚠ 有 ${late.length} 条插话在作业收尾时才到、没送进去：${brief}；要它处理就用 resume 重发`
+        const text = typeof out.text === 'string' && out.text !== '' ? `${out.text}\n${line}` : line
+        out = { ...out, undelivered: late, text }
       }
     } catch {}
     // 主会话按 reply.usageParts 记每日用量；没有 usage 时不带这个字段（未知，不是 0）。
@@ -822,13 +834,19 @@ const main = async () => {
       stdio: [stream ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
+    let err = ''
+    // spawn 失败（ENOENT 等）以 'error' 事件到达：没有监听器 runner 会直接崩掉、不写结果。挂上之后 'close'
+    // 照常触发，下面 `claude exited` 那条结果会带上这个原因。
+    child.on('error', e => {
+      err += `\n${e?.message ?? e}`
+      if (e?.code === 'ENOENT' && !process.env.DELEGATE_CHILD_CMD) err += `（没找到 ${cmd}：设 DELEGATE_CLAUDE 指向 claude.exe）`
+    })
     if (control) {
       control.state.childPid = child.pid ?? null
       control.write(true)
     }
     watch.start(child.pid) // 5 秒后采第一次，之后每 20 秒一次
     let out = ''
-    let err = ''
     let buf = ''
     let parsed
     let sid = control?.state.sessionId ?? null
@@ -844,10 +862,20 @@ const main = async () => {
     let askPending = false // 这一次 pendingClose 是在等请示的回复
     let askTimedOut = false
     let stdinClosed = false
+    // 子进程提前退出时，写 stdin 的 EPIPE/EOF 也是异步的 'error' 事件，writeUser 的 try/catch 接不住。
+    child.stdin?.on('error', e => {
+      noteError('stdin', e)
+      closeStdin()
+    })
     const closeStdin = () => {
       if (stdinClosed) return
       stdinClosed = true
       try { child.stdin.end() } catch {}
+      // 插件看到 inputClosed 就不再往 inbox 投插话；之后才到的会在 done() 里报成未送达。
+      if (control) {
+        control.state.inputClosed = true
+        control.write(true)
+      }
     }
     const writeUser = text => {
       if (!stream || stdinClosed) return false
@@ -924,7 +952,8 @@ const main = async () => {
     // closed once a result has waited SEND_GRACE_MS with nothing queued.
     const poll = setInterval(() => {
       if (control) {
-        const messages = control.drain()
+        // 送不进去的（非流式、stdin 已关）不取出来：留在 inbox 里，done() 收尾时报成未送达。
+        const messages = stream && !stdinClosed ? control.drain() : []
         let wrote = false
         for (const text of messages) {
           if (writeUser(text)) {
@@ -932,7 +961,8 @@ const main = async () => {
             pendingClose = false
             try { control.append(JSON.stringify({ type: 'sent', at: Date.now(), text: text.slice(0, 500) })) } catch (e) { noteError('append:sent', e) }
           } else {
-            try { control.append(JSON.stringify({ type: 'dropped', at: Date.now(), reason: 'job is not in stream mode' })) } catch (e) { noteError('append:dropped', e) }
+            undelivered.push(text)
+            try { control.append(JSON.stringify({ type: 'dropped', at: Date.now(), reason: 'stdin write failed', text: text.slice(0, 500) })) } catch (e) { noteError('append:dropped', e) }
           }
         }
         // 回复送到了：宽限回到 2 秒，阶段回到 working，请示一并清掉——外部按 status.json 判断时
