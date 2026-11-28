@@ -313,8 +313,9 @@ export const formatList = (
         ? `${st?.phase === undefined ? '' : ` · ${st.phase}`}${st?.lastTool ? ` · 最后工具 ${st.lastTool}` : ''}${st?.retry?.retrying ? ` · 断流，agy 自动重试中（第 ${st.retry.count} 次）` : ''}`
         : ''
     const tail = [
-      rec.status === 'running' || rec.status === 'orphaned'
-        ? `   ↳ 接着做：resume "${rec.sessionId ?? rec.jobId}"（delegate_flash/pro/gpt 的 resume 参数）`
+      // 没有 agent id 就不提 resume：按作业 id resume 会被拒（会话没建起来，只能重新派）。
+      (rec.status === 'running' || rec.status === 'orphaned') && rec.sessionId !== null && rec.sessionId !== ''
+        ? `   ↳ 接着做：resume "${rec.sessionId}"（delegate_flash/pro/gpt 的 resume 参数）`
         : '',
       rec.status === 'running' ? `   ↳ 看进度：delegate_status "${rec.jobId}" · 取消：delegate_cancel "${rec.jobId}"` : '',
       rec.error === undefined ? '' : `   ↳ 失败原因：${rec.error.slice(0, 200)}`,
