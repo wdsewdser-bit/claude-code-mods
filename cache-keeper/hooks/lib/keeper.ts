@@ -211,6 +211,10 @@ export type AgentTrack = {
   isPingAnswered: boolean
   /** That keepalive rewrote the entry instead of reading it. */
   isPingMissed: boolean
+  /** Shadow mode's simulated clock: the last would-have, null before one. */
+  shadowLastAt: number | null
+  /** Would-have keepalives since its last real run. */
+  shadowKeepalives: number
 }
 
 export type AgentDecision = 'fire' | 'wait' | 'forget'
