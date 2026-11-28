@@ -356,11 +356,12 @@ const ddPlan = (old, a, nt, total, label, fullLen) => {
   const unseen = new Array(ops.length).fill(false);
   for (let i = fe - 1; i >= 0; i--) { const op = ops[i]; if (op.k === "del") continue; if (old.has(op.n + (ops[fe].o - ops[fe].n))) break; unseen[i] = true; }
   for (let i = le + 1; i < ops.length; i++) { const op = ops[i]; if (op.k === "del") continue; if (old.has(op.n + (ops[le].o - ops[le].n))) break; unseen[i] = true; }
-  // A run of added lines between two matched lines is a gap between two earlier reads, not a change, when no old line
-  // between those two was ever cached (a deletion there means a cached line, so a real edit still shows as one).
+  // A run of added lines between two matched lines is a gap between two earlier reads, not a change, when the old lines
+  // are not adjacent and none between them was ever cached (a deletion there means a cached line, and lines inserted
+  // between two adjacent old lines are a real insertion, so both still show as changes).
   for (let i = fe + 1, prev = fe; i <= le; i++) {
     if (ops[i].k !== "eq") continue;
-    if (i > prev + 1) {
+    if (i > prev + 1 && ops[i].o - ops[prev].o > 1) {
       let cached = false;
       for (let k = ops[prev].o + 1; k < ops[i].o && !cached; k++) if (old.has(k)) cached = true;
       if (!cached) for (let t = prev + 1; t < i; t++) unseen[t] = true;
