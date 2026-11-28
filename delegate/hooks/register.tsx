@@ -510,12 +510,19 @@ const paneAction = async ($: EngineInterface, fn: () => Promise<void>): Promise<
   try { await fn() } catch (error) { await setFlash($, `CPA 操作失败：${messageOf(error).slice(0, 200) || '未知错误'}`) }
   await redraw($)
 }
-const refreshProviders = async ($: EngineInterface): Promise<void> => {
-  const result = await admin($, 'providers')
-  cpaProviders = result.providers || []
+const fetchProviders = async ($: EngineInterface): Promise<void> => {
+  cpaProviders = (await admin($, 'providers')).providers || []
+}
+// 把 CPA 的供应商名单同步进 cfg：会经 saveConfig 写 state，绘制路径里不能调；名单没变就不写。
+const syncProviderNames = async ($: EngineInterface): Promise<void> => {
   const config = await loadConfig($)
   const providers = cpaProviders.map(p => ({ id: p.id, name: config.providers.find(x => x.id === p.id)?.name || p.name }))
+  if (JSON.stringify(providers) === JSON.stringify(config.providers)) return
   await saveConfig($, normalize({ ...config, providers }))
+}
+const refreshProviders = async ($: EngineInterface): Promise<void> => {
+  await fetchProviders($)
+  await syncProviderNames($)
   paneLoaded = true
 }
 const refreshAccounts = async ($: EngineInterface): Promise<void> => { cpaAccounts = (await admin($, 'gpt-accounts')).accounts || [] }
@@ -546,7 +553,8 @@ const startLogin = async ($: EngineInterface): Promise<void> => {
   loginUrl = r.url || ''; loginState = r.state || ''
   if (!/^https:\/\//.test(loginUrl) || !loginState) throw new Error('登录接口未返回 URL / state')
   loginNext = 0; loginUntil = Date.now() + 300_000
-  try { await $.process.run(['cmd', '/c', 'start', '', loginUrl]) } catch { /* link remains visible */ }
+  // 不经过 cmd：URL 里的 & 会被 cmd 当成命令分隔符，%xx 还可能被展开。FileProtocolHandler 把整段原样当 URL 交给默认浏览器。
+  try { await $.process.run(['rundll32', 'url.dll,FileProtocolHandler', loginUrl]) } catch { /* link remains visible */ }
 }
 // Called by the existing session-scoped clock, never a short-lived button handler's clock.
 const pollLogin = async ($: EngineInterface): Promise<void> => {
@@ -1325,6 +1333,11 @@ const callTool = async (
       }
     }
   }
+  // resume 传的也可能是作业 id（loadJob 两种都认）：交给 runner 的必须是 agent id，不能把 bg-/fg- 当 --resume。
+  const resumeId = old === undefined ? '' : (old.sessionId ?? '')
+  if (old !== undefined && resumeId === '') {
+    return { result: `delegate: 作业 ${old.jobId} 没有记下 agent id（会话没建起来），无法 resume；去掉 resume 新建一个。`, isError: true }
+  }
   const given = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : undefined
   let cwd = given ?? old?.cwd
   let cwdNote = ''
@@ -1431,7 +1444,7 @@ const callTool = async (
     ...(readPathsActive ? { readPaths } : {}),
     cwd: cwd ?? (recordedCwd === '' ? undefined : recordedCwd),
     maxTurns: typeof input.maxTurns === 'number' ? input.maxTurns : undefined,
-    resume: resume === '' ? undefined : resume,
+    resume: resumeId === '' ? undefined : resumeId,
   }
   // gpt carries no url/key: the runner asks ensure_cpa.py for them (and starts CPA if it is down).
   // The wire model keeps the provider prefix (CPA routes on it); the job record stores the bare one.
@@ -1450,7 +1463,7 @@ const callTool = async (
   const sessionId = resume === '' && target !== 'agy' ? uuid() : undefined
   const record: JobRecord = {
     jobId,
-    sessionId: sessionId ?? resume,
+    sessionId: sessionId ?? resumeId,
     tier: target,
     model: modelId,
     ...('effort' in job && typeof job.effort === 'string' ? { effort: job.effort } : {}),
@@ -1603,7 +1616,12 @@ const ASK_END_NOTE = '它发了请示、等不到回复就结束了，下面是�
 /** cwd 下的改动摘要：失败或中止的作业可能已经写了文件。 */
 const changesIn = async ($: EngineInterface, cwd: string, since: number): Promise<string> => {
   try {
-    const ran = await $.process.run(['git', 'status', '--porcelain'], { cwd, timeoutMs: 15_000 })
+    // 不用 --porcelain：它的路径总是相对仓库根，cwd 在子目录时拼出来的路径全不存在、mtime 过滤失效。
+    // --short 加 relativePaths 的行格式相同，路径相对 cwd（cwd 外的显示成 ../x），直接拼在 cwd 上即可。
+    const ran = await $.process.run(
+      ['git', '-c', 'status.relativePaths=true', '-c', 'core.quotepath=false', '-c', 'color.status=false', 'status', '--short'],
+      { cwd, timeoutMs: 15_000 },
+    )
     if (ran.exitCode !== 0) return `\n⚠ 子进程可能已经改了 ${cwd} 下的文件（不是 git 仓库，列不出改动），重派前先自己检查。`
     // 只算作业开始之后改过的：cwd 里别的未提交改动不归它。
     const touched: string[] = []
@@ -1629,9 +1647,11 @@ const runBackground = async (
   record: JobRecord,
   job: Record<string, unknown>,
 ): Promise<void> => {
+  // 直到 notified=false 存盘之前都留在 ownJobs 里：settle 存了 done 之后还要查额度等好一会儿，
+  // 这段时间计时器若把它当成“没通知过”补发一次，之后这里再写 notified=false 就会重发。
+  ownJobs.add(record.jobId)
   try {
-    ownJobs.add(record.jobId)
-    const done = await settle($, record, await runJob($, job)).finally(() => ownJobs.delete(record.jobId))
+    const done = await settle($, record, await runJob($, job))
     // 完整结果写进 results/<id>.md，计时器补发通知时照它发。
     try {
       const home = await homeOf($)
@@ -1640,12 +1660,15 @@ const runBackground = async (
         await $.fs.write(file, done.result)
       }
     } catch {}
-    // 交给计时器投递：它用会话级的 $，送不进去会每分钟再试。先置位，存盘失败也会补。
-    notifyGeneration += 1
+    // 交给计时器投递：它用会话级的 $，送不进去会每分钟再试。
     record.notified = false
     await saveJob($, record)
   } catch (error) {
     $.ui.log(`delegate: background job ${record.jobId} failed: ${messageOf(error)}`, { to: 'debug' })
+  } finally {
+    // 先放出来再推代数：反过来的话那一拍会因为还在 ownJobs 里被跳过，通知要拖到下一次巡检。
+    ownJobs.delete(record.jobId)
+    notifyGeneration += 1
   }
 }
 
@@ -1756,7 +1779,8 @@ const statusAction = async (
   if (id === '') return { result: 'delegate_status 需要 id（delegate_list 里那个作业 id）', isError: true }
   const rec = await loadJob($, id)
   const root = await rootOf($)
-  const dir = root === undefined ? undefined : jobDir(root, id)
+  // 传的可能是 agent id：目录按作业 id 拼（runner 写的是 jobs/<jobId>）；没有记录时才退回原输入。
+  const dir = root === undefined ? undefined : jobDir(root, rec?.jobId ?? id)
   const status = dir === undefined ? undefined : await readStatus($, dir)
   if (rec === undefined && status === undefined) return noSuchJob(id)
   const result = dir === undefined ? undefined : await readResult($, dir)
@@ -1780,7 +1804,8 @@ const cancelAction = async (
   }
   const root = await rootOf($)
   if (root === undefined) return { result: 'delegate: 找不到家目录，没法取消', isError: true }
-  const dir = jobDir(root, id)
+  // 传的可能是 agent id：取消标记要写进 runner 看的 jobs/<jobId>。
+  const dir = jobDir(root, rec.jobId)
   try {
     await $.fs.write(`${dir}/cancel`, JSON.stringify({ at: Date.now(), by: 'delegate_cancel' }))
   } catch (error) {
@@ -1818,7 +1843,7 @@ const cancelAction = async (
       : `agent ${sessionId} 还在，要接着做就 resume 它（delegate_flash / delegate_pro / delegate_gpt 传 resume: "${sessionId}"），它带着已经做过的内容继续。`
 
   return {
-    result: `[delegate ${id} 已取消${how}]\n${next}`,
+    result: `[delegate ${rec.jobId} 已取消${how}]\n${next}`,
     ...(stillAlive && !forced ? { isError: true as const } : {}),
   }
 }
@@ -1840,7 +1865,8 @@ const sendAction = async (
   }
   const root = await rootOf($)
   if (root === undefined) return { result: 'delegate: 找不到家目录，没法送消息', isError: true }
-  const dir = jobDir(root, id)
+  // 传的可能是 agent id：inbox 要写进 runner 读的 jobs/<jobId>。
+  const dir = jobDir(root, rec.jobId)
   const status = await readStatus($, dir)
   if (status !== undefined && status.stream !== true) {
     return {
@@ -1856,7 +1882,7 @@ const sendAction = async (
   }
 
   return {
-    result: `[delegate ${id}] 消息已送到 runner，它会在当前轮结束后把这条当作新一轮处理（不打断正在跑的工具）。用 delegate_status("${id}") 看它有没有接上。`,
+    result: `[delegate ${rec.jobId}] 消息已送到 runner，它会在当前轮结束后把这条当作新一轮处理（不打断正在跑的工具）。用 delegate_status("${rec.jobId}") 看它有没有接上。`,
   }
 }
 
@@ -1981,8 +2007,9 @@ const collectRecoveryOnce = async ($: EngineInterface): Promise<JobRecord[]> => 
   const root = await rootOf($)
   const pending: JobRecord[] = []
   for (const rec of records) {
+    // 本进程还在收尾的作业（已存 done、还没置 notified=false）也跳过：由它自己交给计时器。
+    if (ownJobs.has(rec.jobId)) continue
     if (rec.status === 'running') {
-      if (ownJobs.has(rec.jobId)) continue
       const status = root === undefined ? undefined : await readStatus($, jobDir(root, rec.jobId))
       // 还没有 pid 的新作业：runner 可能只是还没写出 status.json。
       if (status?.pid === undefined && Date.now() - rec.at < START_GRACE_MS) continue
@@ -3257,7 +3284,12 @@ export const register: Register = on => {
     await read($, versionAtom)
     const config = await loadConfig($)
     if (!paneLoaded) {
-      try { await refreshProviders($); await refreshAccounts($) } catch { /* refresh button permits retry */ }
+      // 只试一次，失败了靠「刷新」按钮重试。绘制里只做只读拉取：写 state 会被宿主拒绝。
+      paneLoaded = true
+      try { await fetchProviders($) } catch { /* refresh button permits retry */ }
+      try { await refreshAccounts($) } catch { /* refresh button permits retry */ }
+      // 名单同步要写 cfg/state，挪到下一拍；没有时钟（测试环境）就跳过，点「刷新」时会同步。
+      try { $.clock.after(0, () => { void syncProviderNames($).catch(() => undefined) }) } catch { /* no clock */ }
     }
     const draft = await read($, draftAtom)
     const note = await read($, flashAtom)
