@@ -1367,6 +1367,9 @@ describe('job records', () => {
     expect(out).toContain('已中断')
     expect(out).toContain('fix the parser')
     expect(out).toContain('resume "sid-1"')
+    // 没有 agent id 的中断作业：按作业 id resume 会被拒，不能再提示。
+    const noAgent = normalizeRecord({ ...rec, jobId: 'bg-2', sessionId: null }, 'bg-2') as JobRecord
+    expect(formatList([noAgent], { now, limit: 10, filter: '', live: {} })).not.toContain('接着做：resume')
     expect(spanOf(120_000)).toBe('2 分 0 秒')
     expect(formatStatus(undefined, undefined, [], undefined, now)).toContain('没有这条作业')
   })
@@ -1690,7 +1693,7 @@ describe('gpt quota', () => {
 
 // Exercise the mounted tree: invalid Button children or Select props fail here.
 describe('CPA settings and transactional migration', () => {
-  const wire = (on: never, legacy: boolean, fail: boolean, keepalive: Record<string, unknown> = { enabled: true, sessions: 0, replaysToday: 0, costToday: 0, intervalMinutes: 8, minTokens: 0, maxHours: 0 }) => {
+  const wire = (on: never, legacy: boolean, fail: boolean, keepalive: Record<string, unknown> = { enabled: true, sessions: 0, replaysToday: 0, costToday: 0, intervalMinutes: 8, minTokens: 0, maxHours: 0 }, failProviders = false) => {
     const raw = legacy ? { ...SEED, providers: [{ id: 'command', name: 'Command Code', url: 'https://example.test/v1/chat/completions', key: 'migration-test-secret' }] } : normalize(undefined)
     const store = new Map<string, unknown>([['cfg', raw]])
     let groups = [{ id: 'command', name: 'command', prefix: 'command', protocol: 'chat', baseUrl: 'https://example.test/v1', keyMask: '已设置（••••）', models: ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro', 'keep-existing'] }]
@@ -1708,7 +1711,10 @@ describe('CPA settings and transactional migration', () => {
       const command = e.argv[2]
       calls.push({ command, input, argv: e.argv })
       let result: Record<string, unknown> = { ok: true }
-      if (command === 'providers') result.providers = groups
+      if (command === 'providers') {
+        if (failProviders) result = { ok: false, error: 'simulated providers failure' }
+        else result.providers = groups
+      }
       if (command === 'gpt-accounts') result.accounts = []
       if (command === 'fetch-models') result.models = ['new-one', 'new-two']
       if (command === '--status') Object.assign(result, keepalive)
@@ -1773,7 +1779,33 @@ describe('CPA settings and transactional migration', () => {
     expect(t.calls.filter(c => c.command === 'gpt-accounts')).toHaveLength(1)
     await ui.unmount()
   })
-  test('login opens the full URL without going through cmd', { timeoutMs: 20000 }, async ($, on) => {
+  for (const failProviders of [true, false]) {
+    test(`first pane draw ${failProviders ? 'with providers failing leaves cfg alone' : 'syncs provider names on the next tick'}`, { timeoutMs: 20000 }, async ($, on) => {
+      // 以前拉取失败也会排一次同步，用初始的空名单覆盖 cfg：flash/pro 档位被清空、自定义名称丢失。
+      const t = wire(on as never, false, false, undefined, failProviders)
+      const named = { ...normalize(undefined), providers: [{ id: 'command', name: 'My Command' }] }
+      t.store.set('cfg', named)
+      ;(on as (name: string, fn: () => unknown) => void)('clock.after', () => new Promise(r => setTimeout(() => r({ value: undefined }), 10)))
+      const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+      await new Promise(r => setTimeout(r, 150))
+      const cfg = normalize(t.store.get('cfg'))
+      expect(cfg.providers).toEqual([{ id: 'command', name: 'My Command' }])
+      expect(cfg.slots.flash).not.toBeNull()
+      expect(cfg.slots.pro).not.toBeNull()
+      expect(t.calls.filter(c => c.command === 'providers')).toHaveLength(1)
+      await ui.unmount()
+    })
+  }
+  test('first pane draw drops a provider CPA no longer has once the fetch succeeds', { timeoutMs: 20000 }, async ($, on) => {
+    const t = wire(on as never, false, false)
+    t.store.set('cfg', { ...normalize(undefined), providers: [{ id: 'command', name: 'Command Code' }, { id: 'gone', name: 'Gone' }] })
+    ;(on as (name: string, fn: () => unknown) => void)('clock.after', () => new Promise(r => setTimeout(() => r({ value: undefined }), 10)))
+    const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+    await new Promise(r => setTimeout(r, 150))
+    expect(normalize(t.store.get('cfg')).providers).toEqual([{ id: 'command', name: 'Command Code' }])
+    await ui.unmount()
+  })
+  test('login opens the full URL without going through cmd',{ timeoutMs: 20000 }, async ($, on) => {
     const t = wire(on as never, false, false)
     const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
     await ui.press({ key: 'section-gpt' })
@@ -1885,7 +1917,21 @@ describe('job ids and agent ids', () => {
     expect(t.submitted[0]).not.toContain('old.rs')
   })
 
-  test('a background job is announced once even if the timer sweeps while it is still settling', { timeoutMs: 15_000 }, async ($, on) => {
+  test('a branch header from status.branch is not counted as a changed file', { timeoutMs: 10_000 }, async ($, on) => {
+    const t = jobSetup(on as never, { ok: true, text: 'x' }, { files: new Map(), git: '## master...origin/master\n M old.rs\n', mtimes: { '/work/old.rs': 1 } })
+    ;(on as (name: string, fn: () => unknown) => void)('session.id', () => ({ value: 'sess-me' }))
+    t.store.set('job:fg-br', {
+      owner: 'sess-me', jobId: 'fg-br', sessionId: 'sid-br', tier: 'gpt', model: 'gpt-6.2-sol', cwd: '/work', mode: 'work', ptc: 'only',
+      background: false, status: 'failed', at: Date.now() - 60_000, summary: 'br', notified: false,
+      error: 'delegate: $.process.spawn(node) aborted',
+    })
+    await startSession($ as never)
+    expect(t.gits[0]).toContain('status.branch=false')
+    expect(t.submitted[0]).not.toContain('## master')
+    expect(t.submitted[0]).toContain('没有作业开始后改过的未提交文件')
+  })
+
+  test('a background job is announced once even if the timer sweeps while it is still settling',{ timeoutMs: 15_000 }, async ($, on) => {
     const o = on as (name: string, fn: (_$: unknown, e: never) => unknown) => void
     const waits: ((value: unknown) => void)[] = []
     o('session.id', () => ({ value: 'sess-me' }))

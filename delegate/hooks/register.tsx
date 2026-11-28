@@ -521,11 +521,16 @@ const paneAction = async ($: EngineInterface, fn: () => Promise<void>): Promise<
   try { await fn() } catch (error) { await setFlash($, `CPA 操作失败：${messageOf(error).slice(0, 200) || '未知错误'}`) }
   await redraw($)
 }
+// 至少成功拉到过一次 CPA 名单：之前的 cpaProviders 只是初始的 []，不能拿去覆盖 cfg。
+let providersFetched = false
 const fetchProviders = async ($: EngineInterface): Promise<void> => {
   cpaProviders = (await admin($, 'providers')).providers || []
+  providersFetched = true
 }
 // 把 CPA 的供应商名单同步进 cfg：会经 saveConfig 写 state，绘制路径里不能调；名单没变就不写。
+// 没成功拉到过名单就不写：写进空表会让 normalize 清掉 flash/pro 档位、GPT 来源退回订阅、自定义名称丢失。
 const syncProviderNames = async ($: EngineInterface): Promise<void> => {
+  if (!providersFetched) return
   const config = await loadConfig($)
   const providers = cpaProviders.map(p => ({ id: p.id, name: config.providers.find(x => x.id === p.id)?.name || p.name }))
   if (JSON.stringify(providers) === JSON.stringify(config.providers)) return
@@ -1642,14 +1647,15 @@ const changesIn = async ($: EngineInterface, cwd: string, since: number): Promis
     // 不用 --porcelain：它的路径总是相对仓库根，cwd 在子目录时拼出来的路径全不存在、mtime 过滤失效。
     // --short 加 relativePaths 的行格式相同，路径相对 cwd（cwd 外的显示成 ../x），直接拼在 cwd 上即可。
     const ran = await $.process.run(
-      ['git', '-c', 'status.relativePaths=true', '-c', 'core.quotepath=false', '-c', 'color.status=false', 'status', '--short'],
+      // status.branch=true 时 --short 会多一行 `## 分支`：关掉，下面也跳过 `## ` 行，免得当成删掉的文件。
+      ['git', '-c', 'status.relativePaths=true', '-c', 'core.quotepath=false', '-c', 'color.status=false', '-c', 'status.branch=false', 'status', '--short'],
       { cwd, timeoutMs: 15_000 },
     )
     if (ran.exitCode !== 0) return `\n⚠ 子进程可能已经改了 ${cwd} 下的文件（不是 git 仓库，列不出改动），重派前先自己检查。`
     // 只算作业开始之后改过的：cwd 里别的未提交改动不归它。
     const touched: string[] = []
     for (const line of ran.stdout.split('\n')) {
-      if (line.trim() === '') continue
+      if (line.trim() === '' || line.startsWith('## ')) continue
       const name = line.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, '')
       const stat = await $.fs.stat(`${cwd.replace(/\\/g, '/')}/${name}`).catch(() => undefined)
       // 删掉的文件没法看 mtime：照样列出来。
@@ -3314,10 +3320,14 @@ export const register: Register = on => {
     if (!paneLoaded) {
       // 只试一次，失败了靠「刷新」按钮重试。绘制里只做只读拉取：写 state 会被宿主拒绝。
       paneLoaded = true
-      try { await fetchProviders($) } catch { /* refresh button permits retry */ }
+      let fetched = false
+      try { await fetchProviders($); fetched = true } catch { /* refresh button permits retry */ }
       try { await refreshAccounts($) } catch { /* refresh button permits retry */ }
-      // 名单同步要写 cfg/state，挪到下一拍；没有时钟（测试环境）就跳过，点「刷新」时会同步。
-      try { $.clock.after(0, () => { void syncProviderNames($).catch(() => undefined) }) } catch { /* no clock */ }
+      // 名单同步要写 cfg/state，挪到下一拍；只在这次拉取成功后才同步（失败时 cpaProviders 还是初始的 []）。
+      // 没有时钟（测试环境）就跳过，点「刷新」时会同步。
+      if (fetched) {
+        try { $.clock.after(0, () => { void syncProviderNames($).catch(() => undefined) }) } catch { /* no clock */ }
+      }
     }
     const draft = await read($, draftAtom)
     const note = await read($, flashAtom)
