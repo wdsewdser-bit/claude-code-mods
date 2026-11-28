@@ -341,9 +341,9 @@ export function judgeTranscript(
     add({ type: 'schedule-wakeup', id: wakeup.id, detail: wakeup.detail })
   }
   for (const cron of digest.crons) {
-    // Crons live in the session's memory only, like a background Bash: a long silence or an
-    // earlier restart already ended them.
-    if (stale || old(cron)) continue
+    // Crons live in the session's memory only, so an earlier restart already ended them. A long
+    // silence does not: an hourly or daily cron sits in a quiet session, and this restart ends it.
+    if (old(cron)) continue
     const tokens = (cron.result ?? '').split(/[^A-Za-z0-9_-]+/)
     const deleted = digest.cronDeletes.some(id => !!id && (id === cron.id || tokens.includes(id)))
     if (!deleted) add({ type: 'cron', id: cron.id, detail: cron.detail })

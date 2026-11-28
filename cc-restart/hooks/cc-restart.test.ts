@@ -400,16 +400,19 @@ test('CronCreate 后用返回的 job id CronDelete → idle', () => {
   expect(verdict.interrupted).toEqual([])
 })
 
-test('CronCreate 没删 → 算中断；静默超时或早于上次重启唤醒的不算', () => {
+test('CronCreate 没删 → 算中断；会话静默 40 分钟仍算，早于上次重启唤醒的不算', () => {
   const lines = [
-    assistantTool('toolu_c1', 'CronCreate', { cron: '*/5 * * * *', prompt: '看一眼', recurring: true }),
+    assistantTool('toolu_c1', 'CronCreate', { cron: '0 * * * *', prompt: '看一眼', recurring: true }),
     userResult('toolu_c1', CRON_RESULT),
     assistantText('done'),
   ]
   expect(judgeTranscript(digestFromLines(lines)).interrupted.map(item => item.type)).toEqual(['cron'])
+  // An hourly cron leaves its session quiet between fires; the restart still ends it.
   const timestamp = '2026-11-10T05:00:00.000Z'
   const silent = digestFromLines([...lines, JSON.stringify({ type: 'system', timestamp })])
-  expect(judgeTranscript(silent, Date.parse(timestamp) + STALE_AFTER_MS + 1).state).toBe('idle')
+  const verdict = judgeTranscript(silent, Date.parse(timestamp) + 40 * 60 * 1000)
+  expect(verdict.state).toBe('working')
+  expect(verdict.interrupted.map(item => item.id)).toEqual(['toolu_c1'])
   const restarted = digestFromLines([
     ...lines,
     wakeMessage('[cc-restart] Claude Code 已重启，请读账本，接着之前的任务继续'),
