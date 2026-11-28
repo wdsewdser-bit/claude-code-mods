@@ -106,8 +106,7 @@ let logPath = ''
 const states = new Map<string, TurnState>()
 
 // The log is one JSONL file, appended to by rewriting it: `$.fs` has no append.
-let logRows: string[] = []
-let logLoaded = false
+// It is read again before every write, so rows another session wrote to the same path are kept.
 let logQueue: Promise<void> = Promise.resolve()
 
 const stateOf = (turnId: string): TurnState => {
@@ -119,19 +118,34 @@ const stateOf = (turnId: string): TurnState => {
   return restart
 }
 
+/** Whether a failed read says the file is simply not there (as opposed to unreadable). */
+const isMissing = (problem: unknown): boolean => {
+  const code = (problem as { code?: unknown } | null)?.code
+  if (code === 'ENOENT' || code === 'ENOTDIR') return true
+
+  return /ENOENT|no such file|not found|does not exist/i.test(messageOf(problem))
+}
+
 const appendRow = async ($: EngineInterface, row: Record<string, unknown>): Promise<void> => {
   if (logPath === '') return
   logQueue = logQueue
     .then(async () => {
-      if (!logLoaded) {
-        logLoaded = true
-        const existing: unknown = await attempt(async () => await $.fs.read(logPath), '')
-        if (typeof existing === 'string' && existing !== '') {
-          logRows = existing.endsWith('\n') ? existing.slice(0, -1).split('\n') : existing.split('\n')
+      if (logPath === '') return
+      let existing: unknown = ''
+      try {
+        existing = await $.fs.read(logPath)
+      } catch (error) {
+        // Only a missing file is an empty log. Any other failure (too large, locked, denied) stops
+        // the session's logging: a write now would replace the rows that could not be read.
+        if (!isMissing(error)) {
+          logError($, 'log', error)
+          logPath = ''
+          return
         }
       }
-      logRows.push(JSON.stringify(row))
-      await $.fs.write(logPath, `${logRows.join('\n')}\n`)
+      const text = typeof existing === 'string' ? existing : ''
+      const gap = text === '' || text.endsWith('\n') ? '' : '\n'
+      await $.fs.write(logPath, `${text}${gap}${JSON.stringify(row)}\n`)
     })
     .catch(error => logError($, 'log', error))
   await logQueue
@@ -224,8 +238,6 @@ export const register: Register = (on, options) => {
     states.clear()
     mainTurnId = undefined
     baseEffort = undefined
-    logRows = []
-    logLoaded = false
     logQueue = Promise.resolve()
     try {
       config = configOf(options as unknown as Record<string, unknown>, await envOf($))
@@ -249,7 +261,8 @@ export const register: Register = (on, options) => {
 
   // A new user message: back to low, with the turn's counts cleared.
   on('turn.start', async ($, e, next) => {
-    if (!enabled) return next(e)
+    // A subagent's or teammate's run is not a new user message: its entry would only push the main turn's out.
+    if (!enabled || e.agentId !== undefined) return next(e)
     states.set(e.turnId, fresh())
     if (states.size > 64) {
       const oldest = states.keys().next()

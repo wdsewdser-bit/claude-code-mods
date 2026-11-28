@@ -13,7 +13,7 @@ manifest 的 `userConfig`（`/config` 里可改），环境变量优先：
 | `enabled` | `EFFORT_AUTO` | `false` | 打开插件。`1/true/yes/on` 为开。 |
 | `maxRaises` | `EFFORT_AUTO_MAX_RAISES` | `4` | 一轮里最多接受几次升档，超过的忽略并在工具结果里说明。 |
 | `maxHighSteps` | `EFFORT_AUTO_MAX_HIGH_STEPS` | `5` | 升到 high / xhigh 一次最多持续几个请求。 |
-| `logPath` | `EFFORT_AUTO_LOG` | 空 | 空表示 `~/.claude/effort-auto/steps-<session>.jsonl`。 |
+| `logPath` | `EFFORT_AUTO_LOG` | 空 | 空表示 `~/.claude/effort-auto/steps-<session>.jsonl`。多个会话可以共用同一个文件（每行带 `sessionId`）：每次写之前都重新读一遍，保留别的会话写入的行；同时写的那一瞬间仍可能丢一行。文件存在却读不出来（超过 4 MiB、被占用、无权限）时本会话停止写日志，不覆盖原文件。 |
 
 常驻档固定为 `low`，不设配置项。
 
@@ -25,7 +25,7 @@ manifest 的 `userConfig`（`/config` 里可改），环境变量优先：
 
 ## 规则
 
-- **常驻 low**：每一轮（收到新的用户消息）从 `low` 开始。
+- **常驻 low**：每一轮（收到新的用户消息）的第一个请求用 `medium` 读消息、判断范围，之后回到 `low`。只在会话本身的 effort 是 `low` 时生效；会话设为 medium 及以上时插件不改档。
 - **升档**：`effort { level: "medium" | "high" | "xhigh", steps?: 3, reason?: "一句话" }`，从**下一个请求**起生效，`steps` 用完自动回到 `low`；可以和其他工具放在同一条消息里并行调用。
 - **强制兜底**：high / xhigh 一次最多 `maxHighSteps`（默认 5）步，超出部分被截断，工具结果里会说明。
 - **每轮上限**：一轮最多接受 `maxRaises`（默认 4）次升档，之后的调用被忽略并在结果里说明，档位不变。
@@ -37,14 +37,14 @@ manifest 的 `userConfig`（`/config` 里可改），环境变量优先：
 每一步一行 JSON：
 
 ```json
-{"at":"2026-10-29T06:00:00.000Z","sessionId":"...","turnId":"...","step":0,"effort":"low","source":"reset","raises":0,"reason":"根因不明","reminder":false,"usage":{"output":144,"thinking_tokens":null}}
+{"at":"2026-10-29T06:00:00.000Z","sessionId":"...","turnId":"...","step":0,"effort":"medium","source":"reset","raises":0,"reminder":false,"usage":{"output":144,"thinking_tokens":null}}
 ```
 
 | 字段 | 说明 |
 | --- | --- |
 | `at` / `sessionId` / `turnId` / `step` | 时间、会话、轮次、该轮内的步号（`turn.step` 的 `index`）。 |
 | `effort` | 这一请求实际用的档位。 |
-| `source` | `default` 常驻 low；`tool` 工具升的档；`expire` 升档在这之前到期，本步落回 low；`reset` 本轮第一步；`cap` 本步之前有一次升档因每轮上限被忽略。 |
+| `source` | `default` 常驻 low；`tool` 工具升的档；`expire` 升档在这之前到期，本步落回 low；`reset` 本轮第一步（固定用 `medium`）；`cap` 本步之前有一次升档因每轮上限被忽略。 |
 | `raises` | 到这一步为止本轮已接受的升档次数。 |
 | `reason` | 生效中的升档写的理由（可选）。 |
 | `reminder` | 这一步的请求是否带着“连续两次报错”的提醒。 |
