@@ -1323,7 +1323,8 @@ describe('job records', () => {
     expect(normalizeReadPaths([' C:/a/ ', 'c:/A', '', 'D:\\b\\', 7, null])).toEqual(['C:/a', 'D:\\b'])
     expect(normalizeReadPaths('C:/a')).toEqual([])
     expect(normalizeReadPaths(undefined)).toEqual([])
-    expect(normalizeReadPaths(['C:/'])).toEqual(['C:'])
+    // 盘符根保留成 C:/：光一个 'C:' 不是绝对路径，ptc-run 会把它丢掉。
+    expect(normalizeReadPaths(['C:/'])).toEqual(['C:/'])
     const rec = normalizeRecord({ tier: 'pro', at: 5, readPaths: ['C:/ext/'] }, 'fg-2')
     expect(rec?.readPaths).toEqual(['C:/ext'])
     expect(normalizeRecord({ tier: 'pro', at: 5, readPaths: [] }, 'fg-3')).not.toHaveProperty('readPaths')
@@ -1689,7 +1690,7 @@ describe('gpt quota', () => {
 
 // Exercise the mounted tree: invalid Button children or Select props fail here.
 describe('CPA settings and transactional migration', () => {
-  const wire = (on: never, legacy: boolean, fail: boolean) => {
+  const wire = (on: never, legacy: boolean, fail: boolean, keepalive: Record<string, unknown> = { enabled: true, sessions: 0, replaysToday: 0, costToday: 0, intervalMinutes: 8, minTokens: 0, maxHours: 0 }) => {
     const raw = legacy ? { ...SEED, providers: [{ id: 'command', name: 'Command Code', url: 'https://example.test/v1/chat/completions', key: 'migration-test-secret' }] } : normalize(undefined)
     const store = new Map<string, unknown>([['cfg', raw]])
     let groups = [{ id: 'command', name: 'command', prefix: 'command', protocol: 'chat', baseUrl: 'https://example.test/v1', keyMask: '已设置（••••）', models: ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro', 'keep-existing'] }]
@@ -1710,7 +1711,7 @@ describe('CPA settings and transactional migration', () => {
       if (command === 'providers') result.providers = groups
       if (command === 'gpt-accounts') result.accounts = []
       if (command === 'fetch-models') result.models = ['new-one', 'new-two']
-      if (command === '--status') Object.assign(result, { enabled: true, sessions: 0, replaysToday: 0, costToday: 0, intervalMinutes: 8, minTokens: 0, maxHours: 0 })
+      if (command === '--status') Object.assign(result, keepalive)
       if (command === 'gpt-login-start') { result.url = 'https://auth.example.test/oauth/authorize?response_type=code&client_id=c%20x&state=s1'; result.state = 's1' }
       if (command === 'save') {
         if (fail) result = { ok: false, error: 'simulated CPA failure' }
@@ -1783,6 +1784,16 @@ describe('CPA settings and transactional migration', () => {
     expect(t.calls.some(c => c.argv[0] === 'cmd')).toBe(false)
     await ui.unmount()
   })
+  test('the GPT section still draws when keepalive --status says ok without the numbers', { timeoutMs: 20000 }, async ($, on) => {
+    // 以前 costToday 缺省时 toFixed 抛错，整个 GPT 区画不出来，之后的按钮全点不到。
+    const t = wire(on as never, false, false, {})
+    const ui = await $.ui.mount({ plugin: 'delegate', surface: 'terminal', component: 'Pane', requestId: 'delegate', props: { title: 'Delegate', focused: true } })
+    await ui.press({ key: 'section-gpt' })
+    expect(t.calls.some(c => c.command === '--status')).toBe(true)
+    await ui.press({ key: 'accounts' })
+    expect(t.calls.filter(c => c.command === 'gpt-accounts').length).toBeGreaterThanOrEqual(2)
+    await ui.unmount()
+  })
 })
 
 // ---- 按 agent id 操作作业、resume 传作业 id、子目录里的改动摘要 -------------------
@@ -1814,7 +1825,34 @@ describe('job ids and agent ids', () => {
     expect(out).toContain(`delegate ${id} 已取消`)
   })
 
-  test('resume given a job id hands the runner that job\'s agent id', { timeoutMs: 10_000 }, async ($, on) => {
+  test('delegate_send refuses once the runner has closed its input, whatever the phase', { timeoutMs: 10_000 }, async ($, on) => {
+    const t = jobSetup(on as never, { ok: true, text: 'x', sessionId: 'sid-cl', turns: 1, ms: 5 }, { files: new Map() })
+    await startSession($ as never)
+    await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'closing' })
+    const id = String(t.runs[0]?.jobId)
+    running(t, id, { pid: 6162, stream: true, inputClosed: true })
+    const out = await jobCall($ as never, 'mcp__delegate__delegate_send', { id, message: 'too late' })
+    expect(text(out)).toContain('isError')
+    expect(text(out)).toContain('resume sid-cl')
+    expect([...t.files.keys()].some(k => k.startsWith(`${ROOT}/${id}/inbox/`))).toBe(false)
+  })
+
+  for (const ok of [false, true]) {
+    test(`messages that arrived after stdin closed get their own line (${ok ? 'success' : 'failure'})`, { timeoutMs: 10_000 }, async ($, on) => {
+      const runnerLine = '⚠ 有 1 条插话在作业收尾时才到、没送进去：check the parser；要它处理就用 resume 重发'
+      const reply = ok
+        // 成功分支：正文超长被截断时，runner 附在末尾的那行会一起被截掉。
+        ? { ok: true, text: `${'x'.repeat(25_000)}\n${runnerLine}`, sessionId: 'sid-u', turns: 1, ms: 5, undelivered: ['check the parser'] }
+        : { ok: false, error: 'boom', text: `partial\n${runnerLine}`, sessionId: 'sid-u', turns: 1, ms: 5, undelivered: ['check the parser'] }
+      jobSetup(on as never, reply, { files: new Map() })
+      await startSession($ as never)
+      const out = text(await jobCall($ as never, 'mcp__delegate__delegate_flash', { task: 'late send' }))
+      expect(out.split('check the parser')).toHaveLength(2) // 恰好出现一次
+      expect(out).toContain('没送进去')
+    })
+  }
+
+  test('resume given a job id hands the runner that job\'s agent id',{ timeoutMs: 10_000 }, async ($, on) => {
     const t = jobSetup(on as never, { ok: true, text: 'x', turns: 1, ms: 5 }, { files: new Map() })
     const base = { tier: 'flash', model: 'command/deepseek/deepseek-v4.1-flash', cwd: '/work', mode: 'read', ptc: 'only', background: false, status: 'done', at: Date.now() - 60_000, summary: 'old' }
     t.store.set('job:fg-old', { ...base, jobId: 'fg-old', sessionId: 'sid-old' })
