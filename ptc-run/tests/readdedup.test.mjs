@@ -277,3 +277,16 @@ test('a never-read gap between two earlier reads is "unseen", not a change', { t
   assert.match(c.out, /@@ 此前未见 第 101–120 行（原文） @@/, 'the gap is shown as never seen: ' + c.out.slice(0, 600))
   assert.ok(!/^\+\d+\t/m.test(c.out), 'the file did not change, so nothing is marked "+": ' + c.out.slice(0, 600))
 })
+
+test('a line inserted between two adjacent seen lines is a "+" change, not "unseen"', { timeoutMs: 60000 }, async () => {
+  const scope = 'dd-insert-' + process.pid
+  fs.writeFileSync(path.join(cwd, 'ins.txt'), HUGE)
+  await run('console.log(tools.read({ path: "ins.txt", offset: 0, limit: 100 }))', { scope })
+  const c = await run([
+    'tools.edit({ path: "ins.txt", old: "row 051 lorem", new: "INSERTED LINE\\nrow 051 lorem" })',
+    'console.log(tools.read({ path: "ins.txt", offset: 0, limit: 101 }))',
+  ].join(NL), { scope })
+  assert.match(c.out, /^\[read-dedup\] ins\.txt 第 1–101 行/, 'a diff against the record: ' + c.out.slice(0, 160))
+  assert.match(c.out, /^\+51\tINSERTED LINE$/m, 'the insertion is a change: ' + c.out.slice(0, 600))
+  assert.ok(!c.out.includes('@@ 此前未见'), 'nothing was unread: ' + c.out.slice(0, 600))
+})
