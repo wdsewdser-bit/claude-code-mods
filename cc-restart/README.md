@@ -85,7 +85,7 @@
 - delegate：`tool_result` 文本 `[delegate ... · 后台任务 bg-xxx] 已启动`，之后没有 `【delegate 后台任务 bg-xxx 完成】` / `失败】`。
 - Monitor：`Monitor` 的 `tool_use` 之后没有对应 task-notification。
 - ScheduleWakeup：最后一次不是 `stop: true`，且其后没有真人消息。
-- CronCreate：存在且没有对应的 `CronDelete`（`CronDelete` 的 id 是 CronCreate 结果里返回的 job id）。和后台 Bash 一样，cron 只活在会话内存里：会话静默超过 30 分钟、或 cron 早于上一次重启的唤醒消息，都不算。
+- CronCreate：存在且没有对应的 `CronDelete`（`CronDelete` 的 id 是 CronCreate 结果里返回的 job id）。cron 只活在会话内存里，早于上一次重启唤醒消息的不算；但和后台 Bash 不同，会话静默超过 30 分钟仍算（每小时、每天触发的 cron 两次之间本来就是静默的）。
 
 都不满足按**空闲**处理，并把依据写进日志和干跑输出。中断任务按 `type+id` 去重。
 
