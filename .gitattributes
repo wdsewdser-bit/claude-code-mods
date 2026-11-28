@@ -1,0 +1,2 @@
+# 统一用 LF：Windows 上 core.autocrlf=true 检出 CRLF 会让比对源码的测试失败。
+* text=auto eol=lf
