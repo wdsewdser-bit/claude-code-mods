@@ -60,7 +60,7 @@ test('a *.test.ts beside register.ts is test scope, not shipped source', (t) => 
   assert.match(r.out, /1 mods, 1 source files/)
 })
 
-test('without an engine contract a $ member missing from the binary is unverified, not missing', (t) => {
+test('without an engine contract plugin.root is unverified, not missing', (t) => {
   const f = fixture(t, { 'hooks/register.ts': "export const register = ($) => { const r = $.plugin.root }\n" }, null)
   const r = run(f)
   assert.equal(r.status, 0, r.out)
@@ -68,6 +68,14 @@ test('without an engine contract a $ member missing from the binary is unverifie
   assert.match(r.out, /engine contract {3}\(none found/)
   assert.match(r.out, /0 missing, 1 suspicious/)
   assert.equal(run(f, ['--strict']).status, 1, '--strict still fails on it')
+})
+
+test('without an engine contract any other $ member missing from the binary is still missing', (t) => {
+  const f = fixture(t, { 'hooks/register.ts': "export const register = ($) => { $.session.vanished(); $.tool.call() }\n" }, null)
+  const r = run(f)
+  assert.equal(r.status, 1, r.out)
+  assert.match(r.out, /^ {2}MISSING {3}session\.vanished {2}\(m, m\/hooks\/register\.ts:1\)$/m)
+  assert.doesNotMatch(r.out, /UNVERIFIED/)
 })
 
 test('with an engine contract a $ member is ok when declared and missing when not', (t) => {

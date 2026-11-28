@@ -50,6 +50,12 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'out',
 const API_RE = /\$\.([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)/g
 const EVENT_RE = /\bon\(\s*(['"])([^'"]+)\1/g
 const EVENT_NAME_RE = /^[A-Za-z][\w.-]*$/
+// $ members the host builds as plain object properties, so they never appear
+// as a quoted literal in the binary and only the engine contract can confirm
+// them. Without a contract these are UNVERIFIED rather than MISSING; every
+// other member absent from the binary stays MISSING. Keep this list small:
+// add a name only when a contract declares it and the binary has no literal.
+const CONTRACT_ONLY_MEMBERS = new Set(['plugin.root'])
 
 interface Usage {
   mod: string
@@ -344,8 +350,9 @@ function classify(usages: Usage[], counts: Map<string, number>,
     } else if (isDeclared) {
       status = 'substring'
       detail = 'not in the binary but declared in a mod .d.ts'
-    } else if (usage.kind === 'api' && contract === null) {
-      // Without the contract a $ member cannot be checked either way.
+    } else if (usage.kind === 'api' && contract === null &&
+               CONTRACT_ONLY_MEMBERS.has(usage.token)) {
+      // Without the contract such a member cannot be checked either way.
       status = 'unverified'
       detail = 'no quoted literal in the binary and no engine contract to ' +
         'check it against; load a mod once so the engine writes ' +
@@ -544,8 +551,9 @@ function main(): number {
              shippedEvents + ' event names (tests excluded)')
   lines.push('binary scan       ' + scanner)
   lines.push('engine contract   ' + (contract ? contractFile
-    : '(none found; $ members missing from the binary are UNVERIFIED, not ' +
-      'MISSING -- load a mod once so the engine writes .claude-plugin/types/)'))
+    : '(none found; ' + [...CONTRACT_ONLY_MEMBERS].join(', ') +
+      ' cannot be verified -- load a mod once so the engine writes ' +
+      '.claude-plugin/types/)'))
   lines.push('')
 
   function section(title: string, items: Finding[]) {
