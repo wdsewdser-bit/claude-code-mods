@@ -244,8 +244,8 @@ describe('shouldContinue', () => {
   })
 
   test('a nearly spent 5-hour window never continues', () => {
-    expect(shouldContinue(89.9, null, DEFAULTS)).toBe(true)
-    expect(shouldContinue(90, null, DEFAULTS)).toBe(false)
+    expect(shouldContinue(97.9, null, DEFAULTS)).toBe(true)
+    expect(shouldContinue(98, null, DEFAULTS)).toBe(false)
     expect(shouldContinue(undefined, null, DEFAULTS)).toBe(true)
   })
 })

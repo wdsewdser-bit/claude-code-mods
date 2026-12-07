@@ -71,6 +71,7 @@ import {
 import type { AnchorCheck, ArchivePage, TaskState } from './ledger.ts'
 import { activitiesOf, filesOf, locate, pathKey, pathsToRead, relativePath, renderWorkset, snippetsOf } from './workset.ts'
 import type { FileContent, OpenTask } from './workset.ts'
+import { renderFlow } from './flow.ts'
 import { assemble, ENDED_STATE, renderAgents, renderCoverage, renderLoadReason, renderTools, rewriteOf } from './handoff.ts'
 import type { RebuiltTool } from './handoff.ts'
 import { extractDecisions, renderDecisions } from './decisions.ts'
@@ -425,6 +426,8 @@ const MAX_ROSTER = 50
 const REBUILT_READ_SHARE = 0.9
 const REBUILT_MIN_DROP = 5_000
 
+type StepUsage = { input: number; read: number; write: number; model?: string }
+
 /** The assumptions used when a session has never switched and cannot say what its prefix costs. */
 const DEFAULT_PREFIX = 30_000
 const DEFAULT_HANDOFF = 8_000
@@ -466,8 +469,10 @@ type State = {
   costlyLoads: Record<string, number>
   /** Groups a ToolSearch loaded since the last main-loop request: not persisted, judged by the next request's usage. */
   pendingLoads: string[]
-  /** The main loop's last request context (input + read + write); not persisted. Null at a window's start. */
-  lastContext: number | null
+  /** The main loop's last measured request; not persisted. Null at a window's start. */
+  lastStepUsage: StepUsage | null
+  /** `requestsSinceSwitch` when a ledger_append last came back as an error: no switch is approved in that step. Not persisted. */
+  ledgerFailedAt: number | null
   /** Groups the gate has held back in this window: each is held back once, the second try goes through. Not persisted. */
   gateAsked: string[]
   /** Groups the gate held back and no load has taken yet: a switch made now is for them. Not persisted. */
@@ -524,9 +529,15 @@ export type Session = {
   pending: () => Pending | null
   blocksCalls: () => boolean
   clearPending: () => void
+  /**
+   * A `ledger_append` came back as an error: a switch rests on the progress being on record,
+   * so an approved one is taken back and no other is approved in the same step. True when
+   * an approval was taken back.
+   */
+  noteLedgerFailure: () => boolean
   /** Copies a conversation that predates this mod; a no-op once anything is on disk. */
   importMessages: (messages: readonly ImportedMessage[]) => Promise<number>
-  buildHandoff: (opts: { isMidTurn: boolean; agents?: readonly AgentNote[] }) => Promise<string>
+  buildHandoff: (opts: { isMidTurn: boolean; agents?: readonly AgentNote[]; withFlow?: boolean }) => Promise<string>
   commitSwitch: (info: { trigger: string; tokensBefore: number | undefined; handoffText: string }) => Promise<void>
   notePrefix: (tokens: number) => void
   /** The window the conversation is in; `await ready()` first, or it reads 1. */
@@ -576,7 +587,7 @@ export type Session = {
    */
   coldResend: (to: string, message: string) => Promise<string | null>
   /** Reads one main-loop request's usage: a request right after a deferred load that rewrote the cache names that load's group. `await ready()` is not needed. */
-  noteStep: (usage: { input: number; read: number; write: number }) => Promise<void>
+  noteStep: (usage: StepUsage) => Promise<void>
   /** The costly groups this session judges by: the cross-session table with this session's own measures on top. `await ready()` first. */
   costlyGroups: () => Record<string, number>
 }
@@ -598,7 +609,8 @@ const emptyState = (): State => ({
   roster: [],
   costlyLoads: {},
   pendingLoads: [],
-  lastContext: null,
+  lastStepUsage: null,
+  ledgerFailedAt: null,
   gateAsked: [],
   gateWanted: [],
   lastPrefix: null,
@@ -1500,6 +1512,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
       if (!isOpened) break
       state.window = next
       state.requestsSinceSwitch = 0
+      state.ledgerFailedAt = null
       state.reminded = { boundary: false, soft: false, urgent: false }
       // A window opened elsewhere starts the ledger clock afresh.
       state.ledgerBase = null
@@ -1902,13 +1915,16 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     }
   }
 
-  const noteStep = async (usage: { input: number; read: number; write: number }): Promise<void> => {
+  const noteStep = async (usage: StepUsage): Promise<void> => {
     await ensureLoaded()
-    const before = state.lastContext
+    const previous = state.lastStepUsage
     // A cache that expired on its own (the wait, not a load, emptied it) is no load's doing: nothing is recorded.
     const expired = isCold({ now: io.now(), cache: null, lastRequestAt: state.lastRequestAt }, config)
+    // A different answering model can independently miss the previous model's cache.
+    const modelChanged = previous?.model !== undefined && usage.model !== undefined && previous.model !== usage.model
     // Two groups loaded in one step rewrote the cache together: neither can be blamed for it alone.
-    if (!expired && state.pendingLoads.length === 1 && before !== null) {
+    if (!expired && !modelChanged && state.pendingLoads.length === 1 && previous !== null) {
+      const before = previous.input + previous.read + previous.write
       const rebuilt =
         usage.read < before * REBUILT_READ_SHARE && before - usage.read > REBUILT_MIN_DROP && usage.write > 0
       if (rebuilt) {
@@ -1920,7 +1936,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
       }
     }
     state.pendingLoads = []
-    state.lastContext = usage.input + usage.read + usage.write
+    state.lastStepUsage = usage
   }
 
   /**
@@ -3186,6 +3202,10 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     // An approval already stands: asking again changes nothing, and re-stamping it
     // would only stretch the time the model has to end the turn.
     if (pending() !== null) return { result: APPROVED }
+    // The other order of the same batch: the entry failed first, then the switch was asked for.
+    if (state.ledgerFailedAt === state.requestsSinceSwitch) {
+      return errorOf('暂不换窗口：同一批里的 ledger_append 失败了，这一步的进度还没记上。把那条记账改好，下一步再申请。')
+    }
 
     const raw =
       typeof input === 'object' && input !== null && !Array.isArray(input)
@@ -3266,6 +3286,14 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     state.pending = null
   }
 
+  const noteLedgerFailure = (): boolean => {
+    state.ledgerFailedAt = state.requestsSinceSwitch
+    const wasApproved = pending() !== null
+    clearPending()
+
+    return wasApproved
+  }
+
   /**
    * The archived records, read only when something is still open: a closed task that left
    * the page may be the sibling that took an open task's place, and the home page names it.
@@ -3284,7 +3312,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     return entries
   }
 
-  const buildHandoff = async (opts: { isMidTurn: boolean; agents?: readonly AgentNote[] }): Promise<string> => {
+  const buildHandoff = async (opts: { isMidTurn: boolean; agents?: readonly AgentNote[]; withFlow?: boolean }): Promise<string> => {
     await ensureLoaded()
     await ensureRequests()
     await ensureReplies()
@@ -3381,6 +3409,24 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     const coverage = renderCoverage(tail)
     const tools = renderTools(costlyToolsOf(loadedTools(rows, state.window), costlyGroups()))
     const loadReason = renderLoadReason(state.gateWanted)
+    // What the home page and the last reply already spell out is only pointed at from the conversation.
+    const shownElsewhere = new Map<number, string>(requests.map(request => [request.seq, '「最近的用户请求」']))
+    if (relay !== undefined) shownElsewhere.set(relay.seq, '「派发来的任务」')
+    const replyRow = lastReply === null ? null : latestAssistantRow()
+    if (replyRow !== null) shownElsewhere.set(replyRow.seq, '「上一次助手的最后回复」')
+    const flow = (budget: number): string => {
+      try {
+        return renderFlow({
+          rows: rows.map(row => (row.role === 'user' ? { ...row, text: stripInjected(row.text) } : row)),
+          shownElsewhere,
+          listedCalls: new Set(actions.map(action => action.seq)),
+          budget,
+        })
+      } catch {
+        // The section is an extra: whatever goes wrong in it, the switch still happens without it.
+        return ''
+      }
+    }
 
     return assemble(
       {
@@ -3389,6 +3435,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
         workset,
         actions,
         isMidTurn: opts.isMidTurn,
+        ...(opts.withFlow === false ? {} : { flow }),
         ...(decisions === '' ? {} : { decisions }),
         ...(loadReason === '' ? {} : { loadReason }),
         ...(coverage === '' ? {} : { coverage }),
@@ -3456,6 +3503,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     state.window += 1
     state.part = 0
     state.requestsSinceSwitch = 0
+    state.ledgerFailedAt = null
     state.reminded = { boundary: false, soft: false, urgent: false }
     // A new window starts with a small context, so the old baseline means nothing.
     state.ledgerBase = null
@@ -3464,7 +3512,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     state.lastHandoff = estimateTokens(info.handoffText)
     state.pending = null
     // The new window's first request has no earlier context to judge a load against.
-    state.lastContext = null
+    state.lastStepUsage = null
     state.pendingLoads = []
     // The gate's memory is per window: the new one may hold back its own loads again.
     state.gateAsked = []
@@ -3582,6 +3630,7 @@ export const createSession =(dir: string, io: Io, config: Config, ancestors: rea
     ready,
     pending,
     clearPending,
+    noteLedgerFailure,
     buildHandoff,
     commitSwitch,
     notePrefix,

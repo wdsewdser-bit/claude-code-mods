@@ -30,6 +30,8 @@ export type Config = {
    * last reply, subagents and tool notes are never cut, so a handoff can run past it.
    */
   handoffTokens: number
+  /** The most the recent conversation may take of the handoff, out of what is left under handoffTokens; 0 leaves it out. */
+  flowTokens: number
   /**
    * Longest the "用户已定决策" section may run, in characters. Past it the oldest
    * decisions are dropped and one line says how many: the newest still stand.
@@ -99,10 +101,11 @@ export const DEFAULTS: Config = {
   ledgerNudgeTokens: 80_000,
   coldMinTokens: 80_000,
   cacheTtlSec: 3_600,
-  noContinueAtPercent: 90,
+  noContinueAtPercent: 98,
   cooldownRequests: 30,
   maxSwitchesPerHour: 4,
   handoffTokens: 15_000,
+  flowTokens: 4_000,
   decisionChars: 3_000,
   noter: false,
   backfill: false,

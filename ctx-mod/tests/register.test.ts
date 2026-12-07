@@ -38,7 +38,7 @@ type World = {
    * model's context window, `threshold` the auto-compaction threshold the summary
    * breakdown carries, and `failBreakdowns` how many breakdown reads still throw.
    */
-  usage: { tokens: number | undefined; window?: number; threshold?: number; failBreakdowns?: number }
+  usage: { tokens: number | undefined; window?: number; threshold?: number; failBreakdowns?: number; fiveHour?: number }
   /** What the mod put on the status line, in order. */
   statuses: (string | undefined)[]
   /** Whether the bottom's `command.run` then raises a `manual` compaction, as the engine would. */
@@ -228,7 +228,7 @@ const world = (
             ? { breakdown: { autoCompactThreshold: w.usage.threshold } }
             : {}),
         },
-        rateLimits: [],
+        rateLimits: w.usage.fiveHour === undefined ? [] : [{ kind: 'five_hour', percentUsed: w.usage.fiveHour }],
       },
     } as never
   })
@@ -869,6 +869,26 @@ test('armed, a main-loop request that read far less right after a deferred load 
   expect(text).toContain('## 加载时会重建缓存的延迟工具')
   expect(text).toContain('- mcp__computer-use__*（上个窗口调用 1 次；上次加载后重写了约 11.7 万 token）')
   expect(text).not.toContain('上个窗口加载并用过的延迟工具')
+})
+
+test('a change in the answering model keeps a simultaneous cache rewrite out of the costly-tool measures', async ($, on) => {
+  const w = world(on, 's-rebuild-model-change', { CTX_MOD: '1' })
+  await boot($)
+  await armedWithFreshLedger($, '把截图流程跑通')
+  w.stepUsage = usageOf(6, 0, 150_000)
+  await step($, 0)
+  await loadScreenshot($, 'tu-load')
+  await callTool($, { tool: 'mcp__computer-use__screenshot', tool_use_id: 'tu-shot' })
+  await toolResult($, 'tu-shot', 'row-shot', 'screen captured')
+
+  // The request hook still names Haiku, but the response reports Sonnet both times.
+  w.stepUsage = { ...usageOf(0, 50_714, 117_386), model: 'sonnet' }
+  await step($, 1)
+  w.stepUsage = { ...usageOf(0, 50_714, 118_000), model: 'sonnet' }
+  await step($, 2)
+
+  expect(await handoffOf($)).not.toContain('加载时会重建缓存的延迟工具')
+  expect([...w.files.keys()].some(path => path.includes('/costly/'))).toBe(false)
 })
 
 test('armed, a ToolSearch that would rebuild the cache is held back past the gate, and the second try goes through', async ($, on) => {
@@ -2814,6 +2834,55 @@ test('armed, each entrypoint keeps its own shared archive', async ($, on) => {
   expect(sharedAttachmentsPath(w)).toBe(slashed(HOME) + '/.claude/ctx-mod/attachments/shared/cli-' + cwdKeyOf('/work') + '.json')
 })
 
+test('desktop startup compacts oversized git context and keeps its raw archive for resume', async ($, on) => {
+  const w = world(on, 's-desktop-lean', { CTX_MOD: '1', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
+  promptBottoms(on)
+  attachmentBottom(on)
+  on('classic.SessionStart', () => ({}))
+  const snapshot = [
+    'This is the git status at the start of the conversation.',
+    'Status:',
+    ' M src/working.ts',
+    ...Array.from({ length: 15 }, (_, i) => `?? artifacts/item-${i}`),
+    '',
+    'Recent commits:',
+    '1234567 earlier work',
+  ].join('\n')
+  await boot($)
+  await $.classic.SessionStart({ source: 'startup' } as never)
+  await composeIds($)
+  const rendered = await attach($, 'session_context', snapshot)
+  expect(rendered).toContain('11 untracked paths omitted')
+  expect(rendered).toContain(' M src/working.ts')
+  expect(rendered).not.toContain('?? artifacts/item-14')
+  const archive = w.files.get(storedAttachmentsPath(w) ?? '')
+  expect(JSON.parse(archive ?? '[]')).toContainEqual({ type: 'session_context', text: snapshot })
+
+  for (const [path, bytes] of w.files) w.readable.set(path, bytes)
+  w.files.clear()
+  await boot($)
+  await $.classic.SessionStart({ source: 'resume' } as never)
+  expect(await attach($, 'session_context', snapshot)).toBe(rendered)
+})
+
+test('a pre-existing Desktop resume never compacts the old startup Git context', async ($, on) => {
+  world(on, 's-desktop-legacy', { CTX_MOD: '1', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
+  promptBottoms(on)
+  attachmentBottom(on)
+  on('classic.SessionStart', () => ({}))
+  const snapshot = [
+    'This is the git status at the start of the conversation.',
+    'Status:',
+    ...Array.from({ length: 15 }, (_, i) => `?? artifacts/item-${i}`),
+    '',
+    'Recent commits:',
+    '1234567 earlier work',
+  ].join('\n')
+  await boot($)
+  await $.classic.SessionStart({ source: 'resume' } as never)
+  expect(await attach($, 'session_context', snapshot)).toBe(snapshot)
+})
+
 test('armed, without a session id only the shared archive is read and written', async ($, on) => {
   const w = world(on, 's-at-no-id', { CTX_MOD: '1' })
   promptBottoms(on)
@@ -3250,6 +3319,96 @@ test('armed, an automatic compaction core summarizes that overtakes a granted sw
   // The window is switched already: no second compaction, and the turn's end asks to go on.
   expect(w.runs).not.toContain('compact')
   expect(w.resubmits.filter(text => text.startsWith('ctx-mod：已换到新的上下文窗口'))).toHaveLength(1)
+})
+
+test('armed, a switch with the 5-hour window all but spent says why it does not carry on', async ($, on) => {
+  const w = world(on, 's-spent-notice', { CTX_MOD: '1' })
+  w.usage.tokens = 350_000
+  w.usage.fiveHour = 99
+  await boot($)
+  await armedWithFreshLedger($, '先看一眼上下文')
+  const approved = await callTool($, { tool: 'mcp__ctx-mod__context', tool_use_id: 'ctx-1', action: 'new' })
+  expect(textOf(approved)).toContain('已批准')
+  w.failWrites = true
+  await callTool($, { tool: 'Read', tool_use_id: 'tu-same', file_path: '/work/a.ts' })
+  await toolResult($, 'tu-same', 'row-same', 'contents')
+  await compact($, 'auto')
+  w.failWrites = false
+
+  await endTurn($, 'answer')
+  expect(w.resubmits).toEqual([])
+  expect(w.notices.some(text => text.includes('没有自动继续（5 小时额度已用 99%）'))).toBe(true)
+})
+
+/** One reply of the model, as the engine stores it. */
+const reply = async ($: Engine, text: string, id: string): Promise<unknown> =>
+  await append($, {
+    message: { type: 'assistant', content: [{ type: 'text', text }] },
+    door: 'response',
+    origin: { kind: 'model' },
+    uuid: id,
+  })
+
+test('armed, a zero-summary switch carries the recent conversation', async ($, on) => {
+  world(on, 's-flow', { CTX_MOD: '1' })
+  await boot($)
+  await armedWithFreshLedger($, '把按钮改成蓝色')
+  await reply($, '我先看配置再改。', 'row-reply')
+  const text = messagesOf(await compact($, 'auto'))[0]?.text ?? ''
+  expect(text).toContain('## 最近的对话')
+  expect(text).toContain('我先看配置再改。')
+  expect(text).toContain('（原文见「最近的用户请求」）')
+})
+
+test('armed, a handoff added after the engine\'s own summary leaves the conversation out', async ($, on) => {
+  const w = world(on, 's-flow-core', { CTX_MOD: '1' })
+  await boot($)
+  await armedWithFreshLedger($, '把按钮改成蓝色')
+  await reply($, '我先看配置再改。', 'row-reply')
+  w.failWrites = true
+  const messages = messagesOf(await compact($, 'auto'))
+  w.failWrites = false
+  expect(messages[0]?.text).toBe('a summary')
+  expect(messages.at(-1)?.text).toContain('这是第 2 个窗口')
+  expect(messages.at(-1)?.text).not.toContain('## 最近的对话')
+})
+
+/** A ledger entry the validation refuses: an in_progress task with no next_step. */
+const badEntry = (id: string) =>
+  ledger({ tool_use_id: id, task_id: 'bad-entry', title: '坏记录', status: 'in_progress', text: '缺下一步' })
+
+test('armed, a ledger_append that fails after the switch was approved takes the approval back', async ($, on) => {
+  const w = world(on, 's-ledger-fail-after', { CTX_MOD: '1' })
+  w.usage.tokens = 350_000
+  await boot($)
+  await armedWithFreshLedger($, '先看一眼上下文')
+  const approved = await callTool($, { tool: 'mcp__ctx-mod__context', tool_use_id: 'ctx-1', action: 'new' })
+  expect(textOf(approved)).toContain('已批准')
+
+  const failed = await callTool($, badEntry('ledger-bad'))
+  expect(failed.isError).toBe(true)
+  expect(textOf(failed)).toContain('刚批准的换窗口已撤销')
+
+  await endTurn($, 'answer')
+  expect(w.runs).not.toContain('compact')
+})
+
+test('armed, a switch asked in the same step as a failed ledger_append is refused until the next step', async ($, on) => {
+  const w = world(on, 's-ledger-fail-before', { CTX_MOD: '1' })
+  w.usage.tokens = 350_000
+  await boot($)
+  await armedWithFreshLedger($, '先看一眼上下文')
+  const failed = await callTool($, badEntry('ledger-bad'))
+  expect(failed.isError).toBe(true)
+  expect(textOf(failed)).not.toContain('已撤销')
+
+  const refused = await callTool($, { tool: 'mcp__ctx-mod__context', tool_use_id: 'ctx-1', action: 'new' })
+  expect(textOf(refused)).toContain('同一批里的 ledger_append 失败了')
+
+  // The next model request opens a new step: a bad entry the model gave up on blocks nothing later.
+  await step($, 1)
+  const later = await callTool($, { tool: 'mcp__ctx-mod__context', tool_use_id: 'ctx-2', action: 'new' })
+  expect(textOf(later)).toContain('已批准')
 })
 
 /** The engine measures the session, as it does after each request. */

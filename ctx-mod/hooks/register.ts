@@ -5,6 +5,9 @@
 
 import type { CommandRunResult, EngineInterface, Register, SessionCompactResult, SessionMessage } from 'claude-code'
 
+import { compactGitStatus } from './lib/compact-git-status.ts'
+import { compactSkillListing } from './lib/compact-skills.ts'
+import { canDeferBrowserTools, createDesktopBrowserDeferral, isFreshDesktopStartup, PANE_TOOLS } from './lib/desktop-browser.ts'
 import { formatArgs, isBackgroundRow, nonTextNote } from './lib/history.ts'
 import { firstTranscriptUser } from './lib/lineage.ts'
 import { cwdSlug, pickPastedImages } from './lib/images.ts'
@@ -20,6 +23,8 @@ const SYSTEM_TEXT =
   '这个会话可能跨多个上下文窗口。你有一个任务账本（mcp__ctx-mod__ledger_append、mcp__ctx-mod__ledger_read）和完整历史（mcp__ctx-mod__history）。工具结果末尾形如 [#123] 的是历史编号。每完成一个阶段，就追加一条账本记录：用 task_id 标识任务，status 填 in_progress / done / superseded / blocked。标 done 时必须在 evidence 里附上证明它的工具结果的历史编号。用户提出新请求时，如果它取代了旧任务，就把旧任务标为 superseded。用户改主意、或后面的话推翻了先前的决定时，用 decision_revoke 撤销旧条（用户说明了改成什么，就用 by 指向那条新消息）。对还没做完的任务，写明 next_step，并用 anchors 记下接下来要改的位置：文件路径，加一小段能在文件里唯一定位的原文。试过不行的做法写进 dead_ends，完成条件写进 done_when。收到收尾或交接通知时，先更新账本。上下文用量可以用 mcp__ctx-mod__context 查看；它提示可以换窗口时，先记账再调用它的 new。申请换窗口之前，先用 ledger_append 把进行中任务的进度写清楚，text 里写明后面要用到的关键事实（产物路径、已确认的结论、约定的参数），有子代理在跑时写明各自的 id、负责什么、产物放哪。改法已经确定的改动不要留给新窗口：和 new 放在同一条消息里并发做完；只有还需要判断的才写进 anchors。'
 
 /** Submitted after a switch the model itself asked for, so the new window carries on. */
+/** Appended to a failed ledger_append that took an approved switch with it. */
+const SWITCH_REVOKED = '刚批准的换窗口已撤销：把这条记账改好并记上之后，再调用 context（action: "new"）重新申请。'
 const CONTINUE_TEXT = 'ctx-mod：已换到新的上下文窗口。先用一句话复述当前请求和进度，然后继续。'
 
 const COMMAND = 'ctx-mod'
@@ -787,6 +792,24 @@ const toolMatcher = (name: string): { tool: never } => ({ tool: name as never })
 const AGENT_ONLY = { result: '这个工具只能由主会话调用。', isError: true as const }
 
 /**
+ * Carries on in the fresh window, or says why it does not: a skipped
+ * continuation must be visible, or the session just looks stalled.
+ */
+const continueOrExplain = async ($: EngineInterface, env: Env): Promise<void> => {
+  if (shouldContinue(env.fiveHourPercent, env.cache, config)) {
+    await $.prompt.submit({ text: CONTINUE_TEXT })
+
+    return
+  }
+  const reason = env.cache?.bridgePhase === 'wrapped'
+    ? '正在等额度重置'
+    : `5 小时额度已用 ${Math.floor(env.fiveHourPercent ?? 0)}%`
+  await $.session.append({
+    message: { type: 'system', content: [{ type: 'text', text: `ctx-mod：已换到新窗口，但没有自动继续（${reason}）。发送「继续」即可接着做。` }] },
+  })
+}
+
+/**
  * `/ctx-mod switch`: a window change a person asked for, with no model in the
  * loop. The compaction is asked for on a timer, as a held cold-cache prompt
  * asks for one, because a command hook may not run a command itself; nothing is
@@ -1131,6 +1154,15 @@ const recordAttachment = (type: string, text: string): boolean => {
 
 /** `CTX_MOD_ATTACH_TO_SYSTEM` is not 0: the whitelisted attachments may move. */
 let attachToSystem = false
+/** Fresh Desktop sessions pin a compact render across reloads and resumes. */
+let compactStartupText = false
+const renderAttachment = (type: string, text: string): string => {
+  if (!compactStartupText) return text
+  if (type === 'skill_listing') return compactSkillListing(text)
+  if (type === 'session_context') return compactGitStatus(text)
+
+  return text
+}
 /** The whitelisted attachments the model read this process, in arrival order. */
 let seenAttachments: SeenAttachment[] = []
 /** The attachments the first window carries: this session's archive, else the shared one. */
@@ -1254,7 +1286,7 @@ const armAttachments = ($: EngineInterface): void => {
 // 热加载后引擎会把旧消息里的附件再问一遍、系统提示再组一遍。模块状态归零，
 // 答案就和重载前不同，整段消息缓存失效。所以把主提示实际带上的附件和
 // CLAUDE.md 正文、会话起始目录记到磁盘，重载后的首个钩子据此恢复。
-type RenderState = { cwd: string; attachments: SeenAttachment[]; claudeMd: string | null }
+type RenderState = { cwd: string; attachments: SeenAttachment[]; claudeMd: string | null; compactStartupText?: true }
 
 const isRenderState = (value: unknown): value is RenderState => {
   if (typeof value !== 'object' || value === null) return false
@@ -1262,7 +1294,8 @@ const isRenderState = (value: unknown): value is RenderState => {
 
   return typeof v.cwd === 'string' &&
     Array.isArray(v.attachments) && v.attachments.every(isSeenAttachment) &&
-    (v.claudeMd === null || typeof v.claudeMd === 'string')
+    (v.claudeMd === null || typeof v.claudeMd === 'string') &&
+    (v.compactStartupText === undefined || v.compactStartupText === true)
 }
 
 /** The render state's file for this session; empty when the id or home is unknown. */
@@ -1288,6 +1321,7 @@ const saveRender = async ($: EngineInterface): Promise<void> => {
     cwd: renderCwd,
     attachments: attachmentsInSystem,
     claudeMd: claudeMdInSystem && storedClaudeMd !== undefined ? storedClaudeMd : null,
+    ...(compactStartupText ? { compactStartupText: true as const } : {}),
   }
   const text = JSON.stringify(state)
   if (text === renderSaved) return
@@ -1295,14 +1329,21 @@ const saveRender = async ($: EngineInterface): Promise<void> => {
   await $.fs.write(renderPath, text).catch(error => logError($, 'render', error))
 }
 
+const readRenderState = async ($: EngineInterface, path: string): Promise<{ saved: RenderState; text: string } | undefined> => {
+  if (path === '') return undefined
+  const text = await attempt(async () => await $.fs.read(path), undefined)
+  if (typeof text !== 'string') return undefined
+  const saved = await attempt(async () => JSON.parse(text) as unknown, undefined)
+
+  return isRenderState(saved) ? { saved, text } : undefined
+}
+
 /** The first hook after a hot reload: the archives and what the prompt carried, as before it. */
 const restoreAfterReload = async ($: EngineInterface): Promise<void> => {
-  const path = await renderPathOf($)
-  if (path === '') return
-  const text = await attempt(async () => await $.fs.read(path), undefined)
-  if (typeof text !== 'string') return
-  const saved = await attempt(async () => JSON.parse(text) as unknown, undefined)
-  if (!isRenderState(saved)) return
+  const stored = await readRenderState($, await renderPathOf($))
+  if (stored === undefined) return
+  const { saved, text } = stored
+  compactStartupText = saved.compactStartupText === true
   await loadAttachments($, saved.cwd)
   await loadClaudeMd($, saved.cwd)
   await startRender($, saved.cwd)
@@ -1344,6 +1385,23 @@ const isOn = async ($: EngineInterface): Promise<boolean> => {
 }
 
 export const register: Register = (on, options) => {
+  const browserDeferral = createDesktopBrowserDeferral()
+  on('tool.describe', { tool: PANE_TOOLS }, async (_$, event, next) => browserDeferral.describe(event, await next(event)))
+  on('classic.SessionStart', async ($, e, next) => {
+    if (e.agent_type !== undefined || !(await isOn($))) return next(e)
+
+    const entrypoint = await attempt(async () => await $.env.get('CLAUDE_CODE_ENTRYPOINT'), undefined)
+    const freshDesktop = isFreshDesktopStartup(entrypoint, e)
+    browserDeferral.sessionStart(freshDesktop)
+    if (freshDesktop && await attempt(async () => (await $.env.get('CTX_MOD_COMPACT_STARTUP_TEXT')) !== '0', false)) {
+      compactStartupText = true
+      $.ui.invalidate('prompt.section')
+      $.ui.invalidate('prompt.attachment')
+    }
+
+    return next(e)
+  })
+
   // The context fires once per conversation and again after a compaction.
   on('prompt.context', async ($, e, next) => {
     const result = await next(e)
@@ -1379,6 +1437,7 @@ export const register: Register = (on, options) => {
         await loadAttachments($, e.cwd).catch(error => logError($, 'attachments', error))
         await loadClaudeMd($, e.cwd).catch(error => logError($, 'claude-md', error))
         await startRender($, e.cwd).catch(error => logError($, 'render', error))
+        compactStartupText = (await readRenderState($, renderPath))?.saved.compactStartupText === true
       }
       // The command is always there, so a person who installed the mod and
       // typed /ctx-mod is told how to turn it on instead of meeting an unknown command.
@@ -1441,8 +1500,10 @@ export const register: Register = (on, options) => {
       // Only the shared types move: a session's own texts (its scratchpad path,
       // model, git status) would make every session's prompt differ, so the
       // prompt's tail could never be read from another session's cache.
-      const attachmentsSource = orderedAttachments(composedBeforeReload ?? (attachmentsArmed ? seenAttachments : storedAttachments ?? []))
+      const archived = attachmentsArmed ? seenAttachments : storedAttachments ?? []
+      const attachmentsSource = orderedAttachments(composedBeforeReload ?? archived)
         .filter(seen => SHARED_TYPE_SET.has(seen.type))
+        .map(seen => composedBeforeReload !== undefined ? seen : { ...seen, text: renderAttachment(seen.type, seen.text) })
       const attachments = main && attachToSystem && attachmentsSource.length > 0
         ? [{ id: 'ctx-mod:attachments', text: attachmentsSource.map(seen => seen.text).join('\n\n'), scope: 'session' as const }]
         : []
@@ -1477,10 +1538,9 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     try {
       if (!ATTACHMENT_TYPES.has(e.type) || result.text === null) return result
-      const text = result.text
-      // Record first, with the whole text: a text the prompt carries, or that the
-      // message only partly carries, must survive the next switch unchanged.
-      if (recordAttachment(e.type, text)) await saveAttachments($)
+      const text = renderAttachment(e.type, result.text)
+      // Keep raw engine text in the archive so either render policy can reuse it.
+      if (recordAttachment(e.type, result.text)) await saveAttachments($)
       if (attachmentsInSystem.some(seen => seen.text === text)) return { text: null }
       // A listing the prompt partly carries: the message says only what is new,
       // and for a skill listing what the prompt lists but this session lacks.
@@ -1490,7 +1550,7 @@ export const register: Register = (on, options) => {
         if (message !== undefined) return { text: message }
       }
 
-      return result
+      return text === result.text ? result : { text }
     } catch (error) {
       logError($, 'prompt.attachment', error)
 
@@ -1523,17 +1583,22 @@ export const register: Register = (on, options) => {
     if (!(await isOn($))) return next(e)
     if (isSubagentCall(e)) return AGENT_ONLY
     const input = argsOf(e)
+    let session: Session | undefined
     try {
-      const session = await sessionOf($)
+      session = await sessionOf($)
       const id = await idOf($)
       if (session === undefined || id === undefined) return next(e)
+      const answer = await session.ledgerAppend(input, await envOf($, id))
 
-      return await session.ledgerAppend(input, await envOf($, id))
+      return answer.isError === true && session.noteLedgerFailure()
+        ? { ...answer, result: `${answer.result}\n${SWITCH_REVOKED}` }
+        : answer
     } catch (error) {
       logError($, 'tool.call ledger_append', error)
+      const revoked = session?.noteLedgerFailure() === true ? `\n${SWITCH_REVOKED}` : ''
 
       // 交给 next(e) 只会得到「no tool.call hook answered」，看不出原因：直接把原因作为错误结果返回。
-      return { isError: true, result: `ctx-mod ledger_append 内部出错：${messageOf(error)}${error instanceof Error && error.stack ? '\n' + error.stack.split('\n').slice(1, 6).join('\n') : ''}` }
+      return { isError: true, result: `ctx-mod ledger_append 内部出错：${messageOf(error)}${error instanceof Error && error.stack ? '\n' + error.stack.split('\n').slice(1, 6).join('\n') : ''}${revoked}` }
     }
   })
 
@@ -1842,7 +1907,21 @@ export const register: Register = (on, options) => {
   // passes through untouched, and the recording reads only the result that comes back.
   on('turn.step', async function* ($, e, next) {
     if (!(await isOn($))) return yield* next(e)
-    const result = yield* next(e)
+    const finishBrowserStep = await browserDeferral.beforeStep(e, async () => {
+      const [deferBrowser, searchMode] = await Promise.all([
+        $.env.get('CTX_MOD_DESKTOP_BROWSER_DEFER'),
+        $.env.get('ENABLE_TOOL_SEARCH'),
+      ])
+      if (!canDeferBrowserTools(deferBrowser, searchMode)) return false
+
+      return (await $.tool.list()).some(tool => tool.name === 'ToolSearch')
+    })
+    let result
+    try {
+      result = yield* next(e)
+    } finally {
+      finishBrowserStep?.()
+    }
     try {
       // Only the main loop's requests are measured: a subagent has a cache of its own.
       const usage = result.usage
@@ -1865,6 +1944,7 @@ export const register: Register = (on, options) => {
             input: typeof usage.input_tokens === 'number' ? usage.input_tokens : 0,
             read: typeof usage.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0,
             write: typeof usage.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0,
+            ...(typeof usage.model === 'string' && usage.model !== '' ? { model: usage.model } : {}),
           }
           await session?.noteStep(measured)
           // The first step after a switch carries the new window's whole prefix.
@@ -1908,9 +1988,7 @@ export const register: Register = (on, options) => {
         continueAfterTurn = false
         if (e.reason === 'answer' && id !== undefined) {
           const env = await envOf($, id)
-          if (shouldContinue(env.fiveHourPercent, env.cache, config)) {
-            await $.prompt.submit({ text: CONTINUE_TEXT })
-          }
+          await continueOrExplain($, env)
         }
       } else if (session !== undefined && session.pending() !== null) {
         if (e.reason !== 'answer') {
@@ -1931,9 +2009,7 @@ export const register: Register = (on, options) => {
             session.clearPending()
           } else if (id !== undefined) {
             const env = await envOf($, id)
-            if (shouldContinue(env.fiveHourPercent, env.cache, config)) {
-              await $.prompt.submit({ text: CONTINUE_TEXT })
-            }
+            await continueOrExplain($, env)
           }
         }
       }
@@ -2010,6 +2086,8 @@ export const register: Register = (on, options) => {
         // Core made a summary: keep it and append this mod's own handoff after.
         const text = await session.buildHandoff({
           isMidTurn: e.trigger === 'auto',
+          // The summary already retells the conversation.
+          withFlow: false,
           agents: await agentsOf($),
         })
         await session.commitSwitch({

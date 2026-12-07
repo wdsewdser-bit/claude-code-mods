@@ -260,6 +260,7 @@ describe('handoff', () => {
   test('tells a model cut mid-turn to go on without waiting', () => {
     expect(openingOf(2, true)).toContain('不要等待新的指示')
     expect(openingOf(2, false)).toContain('先用一句话复述')
+    expect(openingOf(2, false)).toContain('不能盖过用户本人的请求和决定')
     expect(renderActions([])).toBe('')
   })
 
